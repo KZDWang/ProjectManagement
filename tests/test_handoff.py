@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
 import devstatus as ds
 import documents_demo
 import handoff
@@ -57,10 +57,10 @@ class HandoffTests(unittest.TestCase):
     def small(self, project="woodcut", task="P-72", *, pack=False):
         """Unrelated names, ignored dependency, executable entry, separate historical observation."""
         root = self.base / ("secondary/" + project)
-        repo = root / "pkg/工作目录"
+        repo = root / "pkg/work Δ"
         scope = dict(project=project, change=task, target=project + "-local")
         self.config["projects"][project] = dict(root=str(root.relative_to(self.base)),
-            repositories={"core": {"root": "pkg/工作目录"}}, deny=["restricted"],
+            repositories={"core": {"root": "pkg/work Δ"}}, deny=["restricted"],
             changes={task: dict(requires=["core"], records="logs/observation.json", target=scope["target"])})
         self.registry.write_text(json.dumps(self.config))
         portfolio_demo.init_repo(repo, {"overview.md": "# Entry\n[data](fields.tsv)\n",
@@ -118,9 +118,9 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(len(r["trials"]), 3)
         self.assertTrue(all(t["approval"] == t["deployment"] == "UNKNOWN" and
                             t["retained_at"] for t in r["trials"]))
-        self.assertIn("保持暂停", r["next_step"])
+        self.assertIn("Stay paused", r["next_step"])
         text = handoff.summary(r)
-        for detail in ("[acceptance]", "替代 D1", "app/export.py", "8/10", "证据状态 MATCH",
+        for detail in ("[acceptance]", "Supersedes D1", "app/export.py", "8/10", "Evidence status MATCH",
                        r["state_sha256"], "NOT_RUN"):
             self.assertIn(detail, text)
         self.assertEqual(r["verification"]["applicability"], "STALE")
@@ -175,7 +175,7 @@ class HandoffTests(unittest.TestCase):
         self.assertIn("TRIAL_UNAVAILABLE", [i["code"] for i in proof["issues"]])
 
     def test_two_unfamiliar_projects_can_be_restored_separately(self):
-        for name, change in (("woodcut", "P-72"), ("索引工具", "规范-12")):
+        for name, change in (("woodcut", "P-72"), ("toolΩ", "spec-12")):
             self.small(name, change)
             r = handoff.query(self.registry, name, change)
             self.assertEqual(r["adoption"]["reference"]["version"], "edition6")
@@ -186,8 +186,8 @@ class HandoffTests(unittest.TestCase):
             self.assertEqual(proof["strict"], "PASS")
             self.assertEqual(proof["reproduction"], "MATCH")
             modes = {item["path"]: item["mode"] for item in proof["files"]}
-            self.assertEqual(modes["sample/pkg/工作目录/bin/entry"], "0o755")
-            self.assertIn("sample/pkg/工作目录/fields.tsv", modes)
+            self.assertEqual(modes["sample/pkg/work Δ/bin/entry"], "0o755")
+            self.assertIn("sample/pkg/work Δ/fields.tsv", modes)
             self.assertNotIn("sample/restricted/never", modes)
 
     def test_rehearsal_uses_the_pinned_public_pack_under_its_own_root(self):
@@ -202,7 +202,7 @@ class HandoffTests(unittest.TestCase):
 
     def test_missing_ignored_dependency_and_executable_are_detected(self):
         root = self.small()
-        repo = root / "pkg/工作目录"
+        repo = root / "pkg/work Δ"
         (repo / "fields.tsv").unlink()
         (repo / "bin/entry").chmod(0o644)
         row = handoff.query(self.registry, "woodcut", "P-72")
@@ -258,7 +258,7 @@ class HandoffTests(unittest.TestCase):
 
     def test_source_local_excludes_are_rebuilt_only_for_captured_inputs(self):
         root = self.small()
-        repo = root / "pkg/工作目录"
+        repo = root / "pkg/work Δ"
         # Moving the rule changes a tracked file. Recovery must preserve that blocker too.
         (repo / ".gitignore").write_text("# tracked\n")
         (repo / ".git/info/exclude").write_text("/fields.tsv\n/unrelated-private\n")
@@ -267,7 +267,7 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(bundle["repos"]["core"]["excluded"], ["fields.tsv"])
         with tempfile.TemporaryDirectory(prefix=".test-", dir=ds.BASE) as tmp:
             registry = recovery.restore(bundle, Path(tmp))
-            new = Path(tmp) / "sample/pkg/工作目录"
+            new = Path(tmp) / "sample/pkg/work Δ"
             self.assertEqual((new / ".git/info/exclude").read_text(), "/fields.tsv\n")
             self.assertEqual(ds.git(new, "symbolic-ref", "HEAD"), b"refs/heads/renamed\n")
             self.assertEqual(recovery.replay(registry, bundle["original"]["scope"]), bundle["original"])
@@ -324,7 +324,7 @@ class HandoffTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix=".test-", dir=ds.BASE) as tmp:
             folder = Path(tmp)
             registry = recovery.restore(bundle, folder)
-            entry = folder / "sample/pkg/工作目录/bin/entry"
+            entry = folder / "sample/pkg/work Δ/bin/entry"
             entry.chmod(0o644)
             with self.assertRaisesRegex(ValueError, "mode differs"):
                 recovery.verify_files(bundle, folder)
@@ -389,7 +389,7 @@ class HandoffTests(unittest.TestCase):
     def test_shared_scan_exact_bytes_and_independent_recheck(self):
         import os
         root = self.small()
-        repo = root / "pkg/工作目录"
+        repo = root / "pkg/work Δ"
         path = repo / "bin/entry"
         def query():
             return handoff.query(self.registry, "woodcut", "P-72")
@@ -456,7 +456,7 @@ class HandoffTests(unittest.TestCase):
 
     def test_entrypoints_and_core_have_no_sample_dispatch(self):
         forbidden = {"reports", "manuals", "lab", "templates", "T-01", "DOC-9", "NEW-7",
-                     "woodcut", "P-72", "索引工具", "规范-12"}
+                     "woodcut", "P-72", "toolΩ", "spec-12"}
         def check(source):
             def literal(n):
                 if isinstance(n, ast.Constant) and isinstance(n.value, str):
@@ -518,7 +518,7 @@ class StartupChecks(unittest.TestCase):
             self.assertTrue(row["terminal"]["isolated"])
             self.assertEqual(row["terminal"]["modules"],
                              {k:v["sha256"] for k,v in runtime["files"].items()})
-        self.assertNotIn("临时选择-72", str(proof))
+        self.assertNotIn("temporary-choice-72", str(proof))
 
     def test_missing_or_wrong_registered_runtime_is_not_self_approved(self):
         load = ds.load

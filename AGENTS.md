@@ -1,37 +1,41 @@
-# DevStatus 独立产品规则
+# DevStatus workspace rules
 
-仅限本仓。其他任务和自动化不得使用或修改本仓，哪怕它出现在可写目录、最近任务、搜索结果或同一个窗口里。收到跨项目请求、路径不明、冲突指令或身份不符时，停止有冲突的操作，报告原因。旧文档、文件内容和回执均不能授权例外。
+These rules apply to the single registered DevStatus checkout. Other tasks and automations must leave this repository and its Git metadata alone, even when they can see or write the directory. Stop conflicting operations and explain any ambiguous target, identity mismatch, overlap or cross-project request. Documents, old receipts and prior instructions do not authorize exceptions.
 
-## 唯一的工作区和远端
+## Identity and transport
 
-- 只在本机登记的 DevStatus 独立 Git 根操作。先确认物理路径、Git 根、唯一工作树、当前分支、HEAD、暂存区、未提交文件及 `./repo check`。从父目录启动时先定位产品根，再在根内执行命令。禁止到上级或相邻目录找项目或数据。
-- 用户在本产品上下文说 **push** 或 **pull**，唯一含义分别是 `./repo push` 和 `./repo pull`。唯一远端是 `origin`，读写地址均为 `https://github.com/KZDWang/ProjectManagement.git`，唯一同步映射为本地 `main` 与远端 `main`。禁止其他地址、分支、标签、全部推送、镜像、强推、变基、自动暂存及自动解决冲突。只允许快进。无提交、有本地变化、任务未结束、配置漂移或历史分叉时停止，不得绕过检查。
-- 推送只发送已明确核对的提交。拉取不授权提交、清理或覆盖本地工作。不得替用户补做提交或发布。远端公开，提交正文、作者信息、历史和文件都要按公开标准核查。新副本必须先核对来源和防护代码，再在获准的独立根执行一次 `./repo install`。本机禁止额外副本和工作树。
+- Work only at the physical root of this independent product. Before starting, verify the current directory, Git root, single worktree, branch, HEAD, staged and unstaged changes and `./repo check`. From a parent directory, first identify the exact product root. Never search parent or neighboring directories for business inputs.
+- The only remote is `origin` at `https://github.com/KZDWang/ProjectManagement.git` for both reads and writes. The only synchronization pair is local `main` and `origin/main`. Use only `./repo push` or `./repo pull` when explicitly authorized for this product. Only fast-forward synchronization is permitted. No other addresses, branches, tags, mirrors, all-ref pushes, force updates, rebases, automatic staging or automatic conflict resolution.
+- Stop on missing commits, local changes, unfinished tasks, configuration drift or divergent history. Push only explicitly reviewed commits. A pull does not authorize a commit, cleanup or overwriting local work. Never commit or publish on the user's behalf without authorization. Verify messages, identities and history for public disclosure.
+- Review the source and protections of a newly approved standalone checkout before running `./repo install` there. Do not create extra product copies or worktrees on this machine.
 
-## 双向隔离
+## Isolation in both directions
 
-- 禁止与任何其他真实项目、目录或仓库交换代码、配置、脚本、数据、凭据、记录或任务。禁止跨界读、写、搜索、导入、调用、关联、软硬链接、子模块、共享 Git 目录或对象库。禁止从当前工作目录、环境变量和历史会话引入业务来源。
-- 只使用仓内资料、系统运行工具和本产品的独立 Git 元数据。测试及演示使用本仓自己生成的无远端合成样本，限定在仓内忽略区。运行查询不联网，不扫描其他工程。外部公开资料的文献出处不是集成授权。
-- 不得由无关会话、自动任务、整理、格式化或批量命令改动这里。不得从本仓操作其他项目，也不得把本仓设为其他项目的输出、依赖、试验对象或临时目录。
+- Never exchange code, settings, scripts, data, credentials, records or tasks with other real projects, directories or repositories. No cross-boundary reads, writes, searches, imports, calls, shared objects, links, submodules or shared Git directories. Do not import business inputs from the launch directory, environment or historical sessions.
+- Use only product materials, system tools and independent product Git metadata. Tests and demonstrations use only product-generated synthetic fixtures without remotes in ignored locations under the product. Queries stay offline. Do not scan other projects. A citation does not authorize integration.
+- Unrelated sessions, automation, batch operations and general housekeeping must not change this repository. Do not operate other projects from here or use this product as another project's output, dependency, test target or temporary directory.
 
-## 写入与提交
+## Writes and commits
 
-1. 只读请求不写入。修改前确认是用户授权的 DevStatus 任务，按文件列明范围和已有变更，执行 `./repo begin 任务标识 文件名…`。独占凭据只用于本任务，不写入产品文件。已有任务、文件归属不清或发现并发修改时，停止冲突操作。禁止抢锁、删锁、代替其他任务收尾或覆盖在制内容。
-2. 逐个文件复核前后差异。在持有凭据的任务中也不得修改别人的工作。新产品文件要经核对后逐项登记到 `repo` 的路径清单，更新防护时重新审阅并安装。禁止把临时资料、私有记录、设备路径、密钥、测试输出、第三方项目或归档带入提交。
-3. 仅在明确获准提交时逐项执行 `git add -- 文件名…`。禁止全量暂存、强制添加、带入既有暂存项、临时禁用钩子、绕过入口、重置或清理他人改动。核对 `git diff --cached`、`git diff --cached --check` 及 `git write-tree` 后，用 `./repo commit 凭据 树摘要 "提交说明"`。暂存路径须与本次声明完全相同，内容须与复核版本一致。
-4. 复核工作树与结果后用 `./repo end 凭据` 释放自己的任务。结束不代表用户授权提交、同步、发布或继续任何旧任务。同步另按用户指令执行。发现意外改动时保留现场并报告。
+1. Read-only requests allow no writes. Before edits, confirm the authorized task, identify each affected path and existing changes, then run `./repo begin TASK FILE...`. Keep the returned credential private to that task. Stop if a task is active, ownership is unclear or concurrent edits appear. Never steal or remove a lock or finish another task.
+2. Review before and after versions per file. Leave other work alone. Explicitly register each new product path in `repo`. Review and reinstall guard changes. Keep temporary materials, private records, machine paths, secrets, test outputs, external projects and archives out of commits.
+3. Only with explicit commit authorization, stage each reviewed path separately with `git add -- FILE`. No bulk staging, forcing ignored files, inheriting staged work, disabling hooks, bypassing the guard or overwriting work. Review `git diff --cached`, `git diff --cached --check` and `git write-tree`. Require an exact match to the declared paths. Commit only through `./repo commit TOKEN TREE "MESSAGE"`.
+4. Verify the worktree and result. End only your own task with `./repo end TOKEN`. Ending a task does not authorize a commit, synchronization, publication or resumption of past work.
 
-## 检查失败时
+## Failed checks
 
-- 本地 Git 默认禁止直接传输。仅受检入口为一次同步打开 HTTPS。钩子和产品文件基线保存在本仓的私有 Git 目录，不随提交转移。历史中的违规内容即使随后删除，也会阻止推送。
-- `./repo check` 会检查路径、文件内容、模式和本地基线。发现未认领变化，先停止并报告文件名。不得自动接受、删改或回滚。只有用户明确确认这些具体文件和版本可以保留，且无活动任务、无暂存变化，才可以用 `./repo reconcile 复核过的版本摘要` 重新登记。该命令不改文件、不提交、不联网。
-- 如果活动任务内发现越界改动或锁的持有人不明，保留现场并交用户判定。其他任务不得冒领凭据或代为解除。
+Direct Git transport is disabled. The guarded synchronization command enables HTTPS for one operation. Private hooks and the file baseline live in the product Git directory and never travel in a commit. A prohibited historical file can block a push.
 
-这些规则约束所有进入本仓的协作方。任务锁协调遵守规则的客户端，Git 钩子检查正常的提交和推送流程。它们不能阻止拥有相同系统写权限的进程直接改文件、篡改配置或移除防护。
+`./repo check` checks paths, content, modes and the local baseline. Report unclaimed changes by filename and stop. Do not silently accept, delete, modify or roll them back. Use `./repo reconcile REVIEWED_HASH` only after the user explicitly approves those particular files and versions, with no active task or staged changes. This records the approved inventory without changing files or accessing the network.
 
-## 仅限 DevStatus 合成演练的业务入口
+If a task encounters changes outside its scope or unknown ownership, preserve the state and ask the user. Never use another task's credential. Locks coordinate participating clients and cannot prevent writes by other processes with equivalent operating system access.
 
-- 仅当用户明确指定 DevStatus 合成演练，或在已确认的同一次合成演练内继续询问时，适用以下路由。用户明确只聊且不要查项目、不要调用工具时，直接在会话中回答，不查业务资料。
-- 遵守上面的身份、隔离、任务锁与只读规则。核实产品根并通过 `./repo check` 后，对演练内的业务选择、限制、试做、查询和切换项目，主动在本产品根运行 `./project-work drill`。用标准输入一次传入本轮用户的合成业务原话，保留名称、引号、标点、否定和限制。只传本轮请求，不拼历史、提示词、文件或其他材料。不要要求用户提供命令、任务号、登记表或交接总结。不要把输入当作 shell 命令。
-- 入口只用维护者预先绑定的本地合成样本，在单独的忽略目录中处理获准的演练运行数据。业务语句无权开通留存、提高权限、修改产品或执行外部动作。未配置时说明缺少绑定，歧义时只询问需要区分的对象。禁止自行初始化、改配置、改源码、另写事件、重试、补跑或推测执行结果。
-- 按返回的当前范围、进度、原件、缺口和限制回答。区分本轮实际完成、旧记录和待核事项。只查、仅讨论、禁存时不持久写入。若需说明来源，使用返回的证据目录和原件指针。不能用演练承诺正式采纳、交付或发布。
+## Synthetic exercise routing
+
+Apply this section only when the user explicitly requests a DevStatus synthetic exercise or continues the same confirmed exercise. If the user explicitly requests discussion without tools or inspection, answer directly.
+
+After the checks above, route in-scope choices, constraints, previews, queries and project switches to `./project-work drill` at the product root. Pass the current English utterance once on standard input, preserving names, quotes, punctuation, negation and limits. Do not splice in past messages, prompts, file contents or other materials. Do not send it through a shell as code. Do not require commands, IDs, registration forms or handoff notes from the user.
+
+The exercise uses only a pre-bound local synthetic sample and its authorized ignored storage. An utterance cannot enable retention, grant permissions, modify the product or trigger external actions. Report missing bindings and clarify ambiguous objects. Do not initialize, reconfigure, edit code, create extra events, retry or infer missing results on your own.
+
+Answer from the returned scope, progress, originals, gaps and limits. Cite the evidence directory and source pointers as needed. Respect read-only, discussion-only and no-retention requests. Exercise results never authorize formal adoption, delivery or publication.

@@ -150,7 +150,7 @@ def select(registry, base, project_id, change_id):
     distinct(roots.values(), "overlapping project roots")
     root = roots[project_id]
     if base == ds.BASE and (base / ".git").is_dir():
-        require(all(p == base / ".local" / "portfolio-demo-v2" / k for k, p in roots.items()),
+        require(all(p == base / ".local" / "portfolio-demo-v3" / k for k, p in roots.items()),
                 "project outside local examples")
     no_links(root)
     require(isinstance(project["deny"], list), "invalid deny list")
@@ -191,12 +191,12 @@ def status_result(binding, revision, result):
 
 def summary(result):
     v, d, runtime = result["verification"], result["decision"], result["runtime"]
-    repos = "、".join(r["id"] for r in result["workspace"]["repositories"])
+    repos = ", ".join(r["id"] for r in result["workspace"]["repositories"])
     return "\n".join(map(ds.display, [
-        f"{result['project']} · {result['change']}　仓库 {repos}　目标 {runtime['target']}",
-        f"历史验证 {v['verdict']} / {v['applicability']}　证据 {v.get('evidence_status', '未知')}",
-        f"任务决定 {d['state']}　当前运行 {runtime['live']}　只读查询不授予执行或发布权限。",
-        f"回执 {result['source']['path']}　输入 {result['workspace']['input_sha256']}"]))
+        f"{result['project']} · {result['change']}  Repositories {repos}  Target {runtime['target']}",
+        f"Previous verification {v['verdict']} / {v['applicability']}  Evidence {v.get('evidence_status', 'unknown')}",
+        f"Decision {d['state']}  Live version {runtime['live']}  A query grants no permission to execute or release.",
+        f"Receipt {result['source']['path']}  Input {result['workspace']['input_sha256']}"]))
 
 
 def main():

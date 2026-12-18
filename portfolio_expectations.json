@@ -1,6 +1,6 @@
 {
   "Q1": {
-    "question_sha256": "07acea68fbc7a88b24a4d6425d24ce45f6b282fd3f35050328e4a7f70003e722",
+    "question_sha256": "b399ae91e9295950ac55083217d6d7222019436c9e806b96eff634e4090a3264",
     "project": "reports",
     "change": "T-01",
     "expected": {
@@ -11,7 +11,7 @@
     }
   },
   "Q2": {
-    "question_sha256": "c9452eb1751e38d3a07bb2edd85535fef84b177d5bf2e322f4a1f66e01a738fb",
+    "question_sha256": "6055974f4ec87cb00414843f9d5f2094988e333d5c1cbda3b8263e11cfb24d21",
     "project": "templates",
     "change": "T-01",
     "expected": {
@@ -22,7 +22,7 @@
     }
   },
   "Q3": {
-    "question_sha256": "9febf443a3563473ef493eecace291ac1633446e4fe22cf00ae2141b77c7cb5f",
+    "question_sha256": "1fb4650e06ce690138ddf4386863cc5a90100d1319f989c36ff2ece8c5b3a4b3",
     "project": "manuals",
     "change": "DOC-9",
     "expected": {
@@ -33,7 +33,7 @@
     }
   },
   "Q4": {
-    "question_sha256": "a6c244a6aac1147cfec55e6384e185a31038ce97bf7afedcccd144cf0ed3f7cd",
+    "question_sha256": "c1eec61fe1e335aabc6f5acb1e73285341b7db93ea0881fbb8035d3e95ecaeef",
     "project": "lab",
     "change": "NEW-7",
     "expected": {

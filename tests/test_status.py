@@ -9,7 +9,7 @@ import sys
 import tempfile
 import unittest
 
-BASE = Path(__file__).resolve().parent
+BASE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BASE))
 
 CLT_GIT = Path("/Library/Developer/CommandLineTools/usr/bin/git")
@@ -275,7 +275,7 @@ class StatusTests(unittest.TestCase):
         self.query(error=True)
 
     def test_untracked_path_permissions_and_bytes(self):
-        f = self.base / "R1/新\n文件"
+        f = self.base / "R1/new\nfile-\u03bb"
         f.write_bytes(b"\x00a")
         f.chmod(0o600)
         keys = [self.key()]

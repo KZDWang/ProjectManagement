@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-BASE = Path(__file__).resolve().parent
+BASE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BASE))
 import devstatus as ds
 import portfolio
@@ -196,7 +196,7 @@ class GitBoundary(unittest.TestCase):
 
     def test_lock_drift_and_restoration(self):
         token = self.cmd("./repo", "begin", "one", "README.md")
-        self.cmd("./repo", "begin", "two", "PLAN.md", fail="active")
+        self.cmd("./repo", "begin", "two", "CONTRIBUTING.md", fail="active")
         self.cmd("./repo", "end", "wrong", fail="mismatch")
         path = self.root / "AGENTS.md"
         original = path.read_bytes()
@@ -259,9 +259,12 @@ class GitBoundary(unittest.TestCase):
                 path.write_bytes(original)
             else:
                 path.unlink()
-        (self.root / "PLAN.md").symlink_to("README.md")
+        (self.root / "CONTRIBUTING.md").symlink_to("README.md")
         self.cmd("./repo", "check", fail="linked")
-        (self.root / "PLAN.md").unlink()
+        (self.root / "CONTRIBUTING.md").unlink()
+        (self.root / "docs").symlink_to(".", target_is_directory=True)
+        self.cmd("./repo", "check", fail="linked")
+        (self.root / "docs").unlink()
         private = self.root / ".local/private.log"
         private.parent.mkdir()
         private.write_text("private fixture")

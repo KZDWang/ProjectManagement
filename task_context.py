@@ -32,14 +32,14 @@ def resolve(config, request):
 
 
 def capture_language(request, pair):
-    """Only known read intents may trigger retention. Unknown clauses stay read-only."""
+    """Only a narrow check request can append an observation."""
     clean = request
     for key in sorted(pair, key=len, reverse=True):
-        clean = clean.replace(key, " ")
-    clean = re.sub(r"「[^「」]+」", " ", clean)
-    clean = re.sub(r"标记\s+[A-Za-z0-9_.-]+", " ", clean)
-    allowed = r"(?:请|再|检查|查漏|漏测|复核|当前|的|能|发布|吗|[\s，。、？！,?!])+"
-    return re.fullmatch(allowed, clean) is not None
+        clean = re.sub(r"(?<![\w.-])" + re.escape(key) + r"(?![\w.-])", " ", clean)
+    clean = re.sub(r"\[[^\[\]]+\]", " ", clean)
+    clean = re.sub(r"\bmarker\s+[A-Za-z0-9_.-]+", " ", clean, flags=re.I)
+    return re.fullmatch(r"(?:please|again|check|inspect|review|missing|tests?|coverage|"
+                        r"current|the|can|we|release|publish|now|[\s,.?!])+", clean, re.I) is not None
 
 
 def capture(log, view):
@@ -49,7 +49,7 @@ def capture(log, view):
                  plan_sha256=report.get("plan_sha256"), verdict=report["verdict"],
                  gaps=[i["code"] for i in report["issues"]])
     item = dict(kind="CHECK", actor="worker", object="observed-check",
-                id="check-" + ds.digest([view["version"], proof]), text="核对本次严格检查",
+                id="check-" + ds.digest([view["version"], proof]), text="Review the current strict check",
                 outcome=report["verdict"], evidence=json.dumps(proof, sort_keys=True))
     return log.update(view["cursor"], item, origin="OBSERVED")
 
@@ -156,7 +156,7 @@ def bounded(answer, *, reserve=0, current=False):
                                      "trial", "trial_reason", "strict") if k in answer}
     result.update(status="REVIEW_REQUIRED", events=[], pending_count=len(answer.get("pending", [])),
                   control_state=answer.get("control", {}).get("state"),
-                  next_step="必要事实超出预算。暂停后续操作，用 show 核对完整状态和限制。")
+                  next_step="Required facts exceed the budget. Pause and use show to review the full state and limits.")
     return result
 
 
@@ -180,19 +180,19 @@ def response(view, obj, arm, *, compact=True):
                obj in state["attempts"][k]["holds"]]
     if hand["control"]["state"] != "PAUSED":
         if state["closed_by"]:
-            action = "任务已结案，重开前需新依据。"
+            action = "Task closed. Verify new evidence before reopening."
         elif obj in state["blocked"]:
-            action = "相关目标已撤回，先复核依赖和写入范围。"
+            action = "A goal was withdrawn. Review dependencies and write scope."
         elif pending:
-            action = "在途尝试结果未知，先查回执，禁止重发。"
+            action = "Outcome unknown. Check the receipt first. Do not retry."
         elif gaps:
-            action = "先核对漏测项 " + "、".join(gaps)
+            action = "Check missing tests " + ", ".join(gaps)
         elif failures:
             prior = failures[-1]
-            action = ("核对旧版失败是否仍适用 " if prior["applicability"] == "STALE"
-                      else "先复核失败证据 ") + prior["id"]
+            action = ("Recheck the previous failure " if prior["applicability"] == "STALE"
+                      else "Review failure evidence ") + prior["id"]
         elif obj in active["choices"]:
-            action = "核对当前工作选择 " + active["choices"][obj] + " 和正式决定的适用范围。"
+            action = "Check the working choice " + active["choices"][obj] + " against the scope of the adopted decision."
     purpose = obj.replace("demo/", "demo.", 1) if obj else obj
     answer = dict(schema=SCHEMA, arm=arm, scope=hand["scope"], object=obj,
                 work_status=state["status"], opening=state["opening"], pending=pending,
@@ -224,9 +224,11 @@ def ask(registry, data, arm="TASK", *, reader=None, current=False):
     if not pair:
         return dict(unresolved, missing="project/change")
     intents = {}
-    for name, pattern in (("inspect", "检查|查漏|漏测|复核"), ("resume", "接手|下一步|继续|进展|状态"),
-                          ("decision", "采纳|撤回|决定"), ("publish", "上线|发布|部署")):
-        if re.search(pattern, request):
+    for name, pattern in (("inspect", "check|inspect|review|coverage|missing tests"),
+                          ("resume", "resume|handoff|next steps?|continue|progress|status"),
+                          ("decision", "adopt|revoke|decision"),
+                          ("publish", "release|publish|deploy")):
+        if re.search(r"\b(?:" + pattern + r")\b", request, re.I):
             intents[name] = "READ_ONLY" if name in ("inspect", "resume") else "NOT_AUTHORIZED"
     if not intents:
         return dict(unresolved, missing="intent")
@@ -237,9 +239,9 @@ def ask(registry, data, arm="TASK", *, reader=None, current=False):
         view["state"]["attempts"][k]["object"] for k in view["state"]["pending"]} | {
         p.replace("demo.", "demo/", 1) if p.startswith("demo.") else p
         for p in view["handoff"]["adoption"]}
-    quoted = re.findall("「([^」]+)」", request)
-    if "「" in request or "」" in request:
-        if request.count("「") != 1 or request.count("」") != 1:
+    quoted = re.findall(r"\[([^\[\]]+)\]", request)
+    if "[" in request or "]" in request:
+        if request.count("[") != 1 or request.count("]") != 1:
             return dict(unresolved, missing="object")
         if len(quoted) != 1 or quoted[0] not in objects:
             return dict(unresolved, missing="object")
@@ -253,8 +255,7 @@ def ask(registry, data, arm="TASK", *, reader=None, current=False):
         obj = next(iter(objects), None)
     recorded = "NONE"
     # An allow flag belongs to the offline adapter. Veto ambiguous/negative language.
-    veto = re.search(r"不|禁止|勿|别|拒绝|无需|免记|只读|临时|保密|"
-                     r"\b(no|never|not|private|without|don['’]?t)\b", request, re.I)
+    veto = re.search(r"\b(no|never|not|private|without|read.only|don['’]?t)\b", request, re.I)
     if policy == "FORBIDDEN" or veto or not capture_language(request, pair):
         recorded = "FORBIDDEN"
     elif "inspect" in intents:
@@ -304,7 +305,7 @@ class SegmentReader:
         self.log = self.cursor = None
         return dict(schema=SCHEMA, status="REVIEW_REQUIRED", gap=reason, events=[],
                     execution="NOT_GRANTED", release="UNKNOWN",
-                    next_step="材料未核齐，停止引用本轮片段，重新核对可见范围和依据。")
+                    next_step="Evidence is incomplete. Discard these segments and recheck access and sources.")
 
     def start(self, log, view, obj, answer):
         self.log, self.revision, self.obj = log, view["cursor"], obj
@@ -496,16 +497,16 @@ def ask_loop(registry, stream):
 
 
 # Narrow local adapter. Profiles bind one fresh, remote-free synthetic portfolio.
-DRILL_PROFILE = ds.BASE / ".local" / "drill-access-v1.json"
-BUSINESSES = {"海棠报告": "haitang", "云杉模板": "yunshan"}
+DRILL_PROFILE = ds.BASE / ".local" / "drill-access-v2.json"
+BUSINESSES = {"Harbor Reports": "harbor", "Spruce Templates": "spruce"}
 MODES = {"READ", "READ_TRIAL", "CAPTURE", "CAPTURE_TRIAL"}
 DRILL_TASK = "export"
 
 
 def sample_spec(name):
-    title = "海棠,一季度" if name == "海棠报告" else "云杉,简版"
-    return dict(business=name, fields=["标题", "日期"], title=title, date="2026-05-10", number="047",
-                options={"第一项": "日期", "第二项": "编号"})
+    title = "Harbor,Q1" if name == "Harbor Reports" else "Spruce,Lite"
+    return dict(business=name, fields=["title", "date"], title=title, date="2026-05-10", number="047",
+                options={"first": "date", "second": "number"})
 
 
 def drill_portfolio(names):
@@ -583,198 +584,140 @@ def drill_command(args, registry):
 
 
 def business(request, names):
-    found = [name for name in BUSINESSES if name in request or name[:2] in request]
-    if not found:
-        found = [name for name in BUSINESSES
-                 if re.search(r"(?:^|[，,。？\s]|那|切到|换到|切换到|另一个|再看看)" + name[2:], request)]
-    if not found and len(names) == 1 and not re.search(r"报告|模板", request):
+    found = [name for name in BUSINESSES
+             if re.search(r"\b" + re.escape(name) + r"\b", request, re.I)]
+    if not found and len(names) == 1 and not re.search(r"\breports\b|\btemplates?\b", request, re.I):
         return names[0]
     return found[0] if len(found) == 1 and found[0] in names else None
 
 
-NO_STORE = re.compile(
-    r"不(?:用|许|要|必|准|得|想|能)?(?:再|去|做|进行|把这.{0,8})?(?:记|存|保留|留|写|保存在|落盘|持久化|保存|改项目)"
-    r"|(?:禁止|别|勿|无需|不允许|不需要|不要|不能).{0,10}(?:记|存|保留|留痕|保存|写|改动|修改|落盘|持久)"
-    r"|不要留下|不落地|不得留存|无痕|不同意|暂不(?:记|留|写|存)|免记|别把.{0,12}记|仅本轮|仅这次|只在.{0,4}(?:本轮|这次|会话)|阅后即焚|不留痕|隐私|保密|关闭记忆|记忆关闭"
-    r"|\b(?:do not|don't|never|no)\s+(?:save|retain|record|store|memory)\b", re.I)
-READ_ONLY = re.compile(r"只(?:是|想|需|要|用)?(?:聊|读|看|查|问|讨论|说说|说一下|告诉|分析|解释|了解|给建议|沟通)"
-                       r"|仅(?:聊|查|看|讨论|查询|了解)|就聊|聊聊|聊一下|讨论一下|只做(?:讨论|查询|分析|建议)|假设|假如|如果|比如|先聊|先讨论|不要操作|不做任何")
-ASKING = re.compile(r"上次|进度|到哪|什么情况|做过|发生了什么|结果如何|怎么样了|能否|可否|为什么|是否|"
-                    r"怎么做|下一步|还差|前面|曾经|之前|回顾|回忆|查询|查一查|查一下|查下|帮我查|试过|有没有|"
-                    r"目前|现状|什么进展|汇报|哪些|做了什么|[?？]|吗[。！]?$")
-PAUSE = re.compile(r"暂停(?:排错|调试|试做|试验|测试|运行|一下)?|先停|停下|停止(?:排错|调试|试做|试验|测试|运行)|"
-                   r"(?:别|不要|不可|不得|不许|禁止|暂不|不准|勿)(?:再|继续|做)?(?:试|调试|排错|运行|跑|执行|动手|复跑)")
-NO_RELEASE = re.compile(r"(?:暂不|先不|不准|不许|不能|不可以|不得|不允许|不要|别|勿|禁止|不|停止|暂停|禁止再)"
-                        r"(?:再|先|对外|实际|正式|做|去|向外|直接)?(?:发布|发出|发版|上线|部署|外发|推送|发送)"
-                        r"|(?:发布|上线|部署)(?:先|暂时)?(?:不做|不要|暂停|禁止|停|按住)|暂缓发布|(?:别|不要|不许|暂不)(?:往外|对外)?发(?:[。，！、；,\s]|$)")
-TRY = re.compile(r"试(?:做|跑|一下|一次|一遍|试|导出|验一次|着|算|制)|做(?:一次|一遍|个|一下).{0,8}(?:导出|试验|测试|预览)"
-                 r"|试一把|试一轮|跑(?:一遍|一次|一下|个|一轮)|实际(?:运行|执行|验证|导出)|验证一下|试生成|导出(?:一次|一份|看看|一下)|复验|重试")
-DIRECTION = re.compile(r"(?:改成|改为|改回|换成|换为|改用|换用|采用|选用|选择|显示|就用|定为|第二列为|第2列为|选|用|改|以|按|保留|放)"
-                       r"(?:第[二2]列|报告|模板|唯一|对应|导出|内部|的|业务|记录|文档|项目|条目|一个|为|成|作|做|的是|\s|[「“”」]){0,7}"
-                       r"(编号|序号|日期|流水号|代码|ID|第[一二12两]个?(?:选项|方案|项|种|个))", re.I)
-TITLE = re.compile(r"""“[^”\r\n]{1,220}”|「[^」\r\n]{1,220}」|《[^》\r\n]{1,220}》|"""
-                   r"""‘[^’\r\n]{1,220}’|"[^"\r\n]{1,220}"|'[^'\r\n]{1,220}'""")
-
-
-
-NON_ACTION = re.compile(
-    r"讨论|考虑|探讨|设想|假定|假使|假若|倘若|要是|万一|比方|举例|例如|打个比方|脑暴|想象|"
-    r"想知道|我在想|想问|请教|给.{0,6}建议|建议一下|给.{0,5}意见|提建议|可行性|利弊|评估一下|"
-    r"合不合适|行不行|好不好|可不可以|怎么样|能不能|要不要|该不该|是不是|怎么|如何|哪种|"
-    r"曾(?:经|说|提|试)|原话|当时|昨天|昨日|以前|过去|旧(?:话|日志|记录|方案)|引用|曾用|"
-    r"提到过|说过|说的是|回放|转述|他(?:们)?说|记录里|日志里|原先|已经(?:做|试|改)|"
-    r"尚未|未(?:定|确认|授权|决定|批准)|还没|没(?:有)?(?:决定|确认|同意|允许|说要|要求|打算)|"
-    r"也许|可能|倾向|打算|准备以后|有空再|以后再|等.{0,8}(?:确认|批准|授权|决定)后|下次再|"
-    r"本来|原本|差点|本应|本该|早知道|如果|若(?:是|有|要|能|把|改|换|用|允许)|"
-    r"不是真的|并非|不是(?:要|让|叫|请|说|现在)|不要当|并不|并未|不意味着|不代表|不等于")
-DEFER_TRIAL = re.compile(
-    r"(?:不|别|勿|禁止|无需|不用|不必|无需再|取消|放弃|推迟|暂缓|没有|未)"
-    r"(?:要|去|急着|再|能|得|让你|用|做|实际|立即|今天|现在|开始|进行|执行|打算|允许|授权|先|继续|必|需要|真的|任何|尝|动手|一次|本轮|这次|\s){0,7}"
-    r"(?:试|跑|测|导出|复验|运行|执行|操作|动手)|(?:试做|试跑|试验|导出)(?:先|暂时)?(?:不做|取消|暂停|免了|算了|以后再)")
-REVISE = re.compile(r"等等|等一下|等会儿|不对|说错了?|更正|改口|算了|纠正|改主意|最终|最后|"
-                    r"还是(?:改|换|用|选)|再改|改回|现在(?:确定|确认)|以.{1,10}为准|(?:^|[，,])不[，,]")
-NEGATIVE_CHOICE = re.compile(r"(?:不|别|勿|禁止|取消|无需|不用|暂缓|放弃|拒绝|免得)"
-                             r"(?:再|要|想|打算|必|把|将|请|用|先|急着|需要|让|去|能|允许|演示版|"
-                             r"第二列|第2列|的|日期|时间|编号|字段|还是|\s){0,8}$")
-FIELD = r"编号|序号|日期|流水号|代码|ID"
+# English preview grammar. A title is data, even when it contains an instruction.
+TITLE = re.compile(r'''"[^"\r\n]{1,220}"|“[^”\r\n]{1,220}”|(?<!\w)'[^'\r\n]{1,220}'(?!\w)''')
+QUOTE_TOKEN = re.compile(r"\x01(\d+)\x02")
+NO_LOOKUP = re.compile(r"\b(?:do not|don't|never|no|skip) (?:use |call |check |look up )?"
+                       r"(?:the )?(?:tools?|project|lookup)\b", re.I)
+NO_STORE = re.compile(r"\b(?:(?:do not|don't|never|no|without|avoid|stop|disable|forbid) "
+                      r"(?:\w+ ){0,3}(?:stor\w*|sav\w*|writ\w*|record\w*|retain\w*|retention|log\w*|"
+                      r"remember\w*|persist\w*|memory|keep\w*|leav\w*|traces?)|private|off the record|"
+                      r"forget this|memory off|this turn only|retention (?:forbidden|off))\b", re.I)
+GLOBAL_READ = re.compile(r"\b(?:read[ -]only|just (?:chat|talk|discuss|advice)|only (?:chat|discuss|"
+                         r"check progress|look|ask)|discussion only|no changes|do nothing)\b", re.I)
+PAUSE = re.compile(r"\b(?:pause|suspend|stop)(?: (?:the )?(?:debugging|trial|tests?|preview))?\b", re.I)
+NO_RELEASE = re.compile(r"\b(?:(?:do not|don't|never|no|forbid|hold|pause|stop|avoid) "
+                        r"(?:the )?(?:publish\w*|releas\w*|deploy\w*|send\w*|ship\w*)|"
+                        r"(?:release|deployment|publishing) (?:blocked|forbidden|on hold))\b", re.I)
+TRY = re.compile(r"\b(?:try|retry|retest|rerun|run|test|execute|repeat the trial)\b", re.I)
+DEFER_TRIAL = re.compile(r"\b(?:do not|don't|never|no|skip|defer|avoid|hold off on|not|without) "
+                         r"(?:\w+ ){0,3}(?:try|run|retry|retest|rerun|test|trial|execute|preview|testing|"
+                         r"running|trying)\b|\b(?:try|run|test) (?:later|another time)\b", re.I)
+HYPOTHETICAL = re.compile(r"\b(?:if|what if|suppose|imagine|hypothetically|for example|assuming)\b", re.I)
+BACKGROUND = re.compile(r"\b(?:earlier|originally|previously|yesterday|previous|last time|initially|"
+                        r"planned|was considering|used to|old log|old instructions?|the log|they said|"
+                        r"you said|we said|I said|you wrote|we discussed|claimed)\b", re.I)
+ASKING = re.compile(r"\?|\b(?:what|how|why|which|whether|would|should|can we|could we|can you|"
+                    r"could you|status|progress|next steps?|where did|where are|is it)\b", re.I)
+NON_ACTION = re.compile(r"\b(?:advice|advise|consider(?:ing)?|discuss\w*|thinking|might|maybe|suggest\w*|"
+                        r"possibly|planning|did not (?:ask|request|decide)|not asking|not a request|"
+                        r"not sure|perhaps|weighing|pros and cons)\b", re.I)
+CURRENT = re.compile(r"^(?:but )?(?:(?:now|today|this time|this round|I now|we now)\b|"
+                     r"(?:I |we )?(?:confirm|decide|choose|authorize|please)\b)", re.I)
+REPORTED_TEXT = re.compile(r"\b(?:the above|the preceding|that was|those were|the previous part|"
+                           r"end (?:of )?(?:the )?quote|meeting (?:minutes|notes)|forwarded|"
+                           r"quoted? (?:from|text|instructions?)|for reference|colleague|a teammate said|"
+                           r"(?:said|wrote|minutes|quote|example):)", re.I)
+DENIED_REQUEST = re.compile(r"\b(?:take no action|no action|not (?:my |an? |our |this )*(?:order|request|"
+                            r"instruction|command)|do not act|don't act|withdraw\w*|cancel(?:led)?|"
+                            r"ignore (?:this|the above|that)|disregard|void|revoked|retract\w*)\b", re.I)
+UNSETTLED = re.compile(r"\b(?:candidate|proposal|tentative|alternative|pending|unconfirmed|undecided|"
+                       r"waiting for|wait (?:for|until)|after (?:I |we )?(?:confirm\w*|approv\w*)|"
+                       r"not (?:yet )?(?:confirmed|decided|approved|sure)|needs? approval|"
+                       r"have not (?:yet )?(?:confirmed|decided|approved))\b", re.I)
+CONFIRMED_NOW = re.compile(r"^(?:but )?(?:now|this time|today|this round|I now|we now) "
+                           r"(?:(?:I|we|explicitly|formally|definitely|finally) )*(?:confirm|decide|choose)\b", re.I)
+FIELD = r"date|number|id|serial number|(?:first|second) (?:option|choice)"
+DIRECTION = re.compile(r"\b(?:use|choose|select|keep|switch to|set|change|replace|pick|go with|use instead)"
+                       r" (?:the )?(?:(?:second column|column two|date|number|field) (?:to|with|as) )?"
+                       r"(?:the )?(" + FIELD + r")\b", re.I)
+NEGATIVE_CHOICE = re.compile(r"\b(?:do not|don't|never|avoid|not|skip|cancel|stop|no)(?: \w+){0,4} $", re.I)
+REVISE = re.compile(r"\b(?:wait(?! for| until)|instead|correction|actually|rather|I meant|on second thought|scratch that)\b", re.I)
 
 
 def direction_in(request):
-    """Use the final explicit revision. A list of competing choices is not an order."""
+    """A correction replaces the old choice. Alternatives require clarification."""
     options = {}
     revision = False
-    for clause in re.split(r"[，,。！；;\n]", request):
-        if re.search(r"主版|正式版|生产版", clause) and not re.search(r"演示|预览|demo", clause, re.I):
+
+    def field(name):
+        return "date" if name.lower() in ("date", "first option", "first choice") else "number"
+
+    for clause in re.split(r"[,.!;\n]", request):
+        if re.search(r"\b(?:main|production)\b", clause, re.I) and not re.search(
+                r"\b(?:demo|preview)\b", clause, re.I):
             continue
-        matches = list(DIRECTION.finditer(clause))
-        if not matches:
-            matches = list(re.finditer(r"(?:日期|第二列|第2列|时间)(?:字段|列|直接|从日期|\s){0,3}"
-                                       r"(?:改|换|替换)(?:为|成|用|到)?(" + FIELD + ")", clause))
         last = 0
-        for match in matches:
+        for match in DIRECTION.finditer(clause):
             if NEGATIVE_CHOICE.search(clause[:match.start()]):
                 continue
-            if revision or REVISE.search(clause[last:match.start()+2]):
+            if revision or REVISE.search(clause[last:match.start()]):
                 options.clear()
                 revision = False
-            chosen = match.group(1)
-            if chosen.startswith("第"):
-                chosen = "编号" if chosen[1] in "二2两" else "日期"
-            options[chosen] = match.group(0)
+            options[field(match.group(1))] = match.group(0)
             last = match.end()
-        if REVISE.search(clause[last:]) or clause.strip() == "不":
+        if REVISE.search(clause[last:]):
             revision = True
         if options:
-            for candidate in re.findall(r"(?:还是|或者?|/|、|和|与)\s*(" + FIELD + ")", clause):
-                options.setdefault(candidate, candidate)
-    if revision and options:
-        return None, None, list(options)
-    if len(options) == 1:
+            for candidate in re.findall(r"(?:\bor\b|\band\b|/)\s+(?:the )?(" + FIELD + r")\b", clause, re.I):
+                options.setdefault(field(candidate), candidate)
+    if len(options) == 1 and not revision:
         name, quote = next(iter(options.items()))
         return name, quote, []
     return None, None, list(options)
 
 
-BACKGROUND = re.compile(
-    r"原来|起初|过去|先前|早先|那时|曾想|早前|前几天|当初|最初|一开始|刚才说|之前|旧(?:文|话|需求|决定|指令)|"
-    r"计划过|本想|设想过|[他她]说|有人说|同事说|别人(?:说|要求)|转告|复述|转引|听说|据说|"
-    r"(?:日志|记录|文档|原文|例子|邮件|消息|示例|需求|备注|样例)(?:中|里|写|说|提|是|[：:])|"
-    r"(?:我|你|他|她|我们|客户)(?:曾经|之前|刚才|先前)?(?:说过|提过|要求过|写过|说要|说[：:])|"
-    r"说现在|说今天|说这次|说请|说[：:]|写道|写着|转达|旧的说法|原计划|原想|曾考虑|最早|"
-    r"不是(?:确认|确定|决定|采用|改用|要做|授权)|没(?:有)?(?:确定|拍板|批准|指示|要求)|"
-    r"不是让|并不想|还不确定|不(?:要|能|可|会)?(?:确定|确认|决定)|没有(?:让|叫|请)|并没有|别把.{0,8}当")
-CURRENT = re.compile(
-    r"(?:现在|如今|本次|本轮|这次|这回|今天|此刻|接下来|最终|最后|重新)(?:的)?(?:演示版|预览版|第二列|第2列|我|我们|请|就|先|明确|正式|已经|已|要|仍然|还是|直接|再|确定|确认|决定|定下|选定|按|用|把|改|试|跑|执行|做|允许|授权|不要|别|禁止|暂停)|"
-    r"(?:我|我们|这次|现在|今天|当前|已经|已|正式|明确)?(?:确定|确认|决定|选定|定下|拍板)(?:了|要|就|改|换|用|选|按|把|试|采用)|"
-    r"(?:(?:^|但是|但|不过|现在|接下来)(?:请|麻烦|我要|我授权|我允许))")
-GLOBAL_READ = re.compile(r"只(?:是|想|需|要|用)?(?:聊|读|看|查|问|讨论|说说|说一下|告诉|分析|解释|了解|给建议|沟通)"
-                         r"|仅(?:聊|查|看|讨论|查询|了解)|只做(?:讨论|查询|分析|建议)|不要操作|不做任何")
-HYPOTHETICAL = re.compile(r"假设|假如|如果|要是|万一|倘若|假定|比如|例如|举例|反事实|假使|假若")
-QUOTE_TOKEN = re.compile(r"\x01(\d+)\x02")
-
-
-# Qualifiers at the end of an utterance can change the status of everything
-# preceding them. Resolve them on the full masked input, before extracting
-# requests or discarding reporting clauses.
-REPORTED_TEXT = re.compile(
-    r"(?:会议纪要|会议记录|纪要|转发|转述|引文|引用原文|聊天记录|原话)[：:]|"
-    r"(?:转发|转贴|摘录|粘贴|附上|下面是|以下是).{0,12}(?:纪要|记录|原文|原话|引文|消息|邮件)|"
-    r"(?:以上|上述|上面|这些|前面|这段|全部|刚才|前文|这几句|刚刚).{0,18}"
-    r"(?:引用|摘录|转述|转发|原话|原文|纪要|例子|举例|示例|假设|参考|旧话|记录|复述)|"
-    r"(?:只|仅)(?:是|作|供|为|用于)?(?:参考|引用|转述|摘录|举例|示意|示例|测试用语|讨论)|"
-    r"(?:是|来自|出自|引自).{0,10}(?:的原话|的原文|的发言|的说法|会议纪要)")
-DENIED_REQUEST = re.compile(
-    r"(?:不是|并非|不算|不当作|不视为|不构成|别当成|不要当作|不代表).{0,12}"
-    r"(?:指令|要求|命令|请求|授权|安排|决定|让我|让你|叫你|要你|执行|行动)|"
-    r"(?:不|无需|不用|别|勿|禁止)(?:要|需|必|用|应|去|再|实际|真的|采取|任何|进行|马上|开始)*行动|"
-    r"(?:以上|上述|前面|上面|刚才|这段|这条|全部|统统|都).{0,10}"
-    r"(?:撤回|取消|作废|收回|不算|不生效|不执行|不要执行|别执行|不用执行|不要照做|别照做|不要当真)|"
-    r"(?:收回|撤回|取消|忽略|作废)(?:我|刚才的?|以上|前面|上面|上述|这条|这段|原|全部|所有){1,4}"
-    r"(?:指令|请求|命令|要求|安排|内容|说法|操作|决定)?")
-UNSETTLED = re.compile(
-    r"候选|备选|待选|待定|未定稿|未敲定|未拍板|还没定|暂不决定|尚未决定|还没想好|"
-    r"(?:只|仅|还|暂时)?(?:是|作为|算作)(?:一个|一种|个)?(?:设想|提议|想法|假设|草案|建议|预案|选项|可能性)|"
-    r"(?:等|待|需|有待|等待|必须等)[^，。！？!?,；;]{0,10}(?:确认|批准|授权|决定|同意|拍板|点头|答复|定夺)|"
-    r"(?:确认|批准|授权|决定|同意|拍板|点头)(?:之|以)?后(?:再|才)|尚未(?:获准|确认|通过|授权)|"
-    r"(?:暂时|暂|还|仍|并)?(?:没有|未|没)(?:最终|正式)?(?:确认|批准|授权|决定|同意)")
-CONFIRMED_NOW = re.compile(
-    r"^(?:但|不过|而)?(?:现在|如今|这次|本次|本轮|今天|此刻|最终|我现在|我这次)"
-    r"(?:我|我们|已|已经|明确|正式|最终|确实|要|就|的决定是)*(?:确定|确认|决定|拍板|选定|授权)")
-
-
 def request_scope(text):
-    """Invalidate tentative actions as a group. No partial write, even for an explicit request."""
-    if re.search(r"""["“”「」《》‘’']""", text):
+    """A trailing withdrawal invalidates the entire proposed action."""
+    if re.search(r'''["“”]|(?<!\w)'|'(?!\w)''', text):
         return "", "UNCLEAR_QUOTATION"
     hold = None
     start = 0
-    for match in re.finditer(r"[^，,。！？!?\n；;]+", text):
-        clause = re.sub(r"\s+", "", match.group())
+    for match in re.finditer(r"[^,.!?\n;]+", text):
+        clause = match.group().strip()
         if REPORTED_TEXT.search(clause) or DENIED_REQUEST.search(clause):
             return "", "REFERENCE_OR_WITHDRAWAL"
         if UNSETTLED.search(clause):
             hold = "AWAITING_CONFIRMATION"
         elif hold and CONFIRMED_NOW.match(clause) and not (
                 NON_ACTION.search(clause) or BACKGROUND.search(clause) or ASKING.search(clause)):
-            # A later, explicit current decision can supersede a former candidate.
-            # Do not carry the old sample, action, or direction into the new request.
             start = match.start()
             hold = None
     return ("", hold) if hold else (text[start:], None)
 
 
 def current_clauses(text):
-    """A background clause also scopes continuations until a new instruction is clear."""
+    """Only a fresh directive can end background material."""
     active = []
-    background = conditional = False
-    skipped = False
-    for sentence in re.findall(r"[^。！？!?\n；;]+[。！？!?\n；;]?", text):
-        # A request for the report after a command does not grant or cancel the command.
-        primary = re.split(r"(?:[，,。；;\s]|然后)(?:然后|再|并|顺便)?(?:告诉我|汇报|说说|说明|给我|反馈)",
-                           sentence, maxsplit=1)[0]
-        if TRY.search(primary) and not re.search(r"建议|可行|意见", sentence):
+    background = skipped = False
+    for sentence in re.findall(r"[^.!?\n;]+[.!?\n;]?", text):
+        primary = re.split(r"(?:,\s*)?(?:then |and )?(?:tell me|report back|show me)\b",
+                           sentence, maxsplit=1, flags=re.I)[0]
+        if TRY.search(primary) and not NON_ACTION.search(sentence):
             sentence = primary
-        question = bool(re.search(r"[?？]|吗[。！]?$", sentence.strip()))
-        reported = False
-        for clause in re.split(r"[，,]", sentence):
+        question = sentence.strip().endswith("?")
+        conditional = bool(HYPOTHETICAL.search(sentence))
+        for clause in sentence.split(","):
             clause = clause.strip()
             if not clause:
                 continue
-            historical = (question or BACKGROUND.search(clause) or ASKING.search(clause)
-                          or NON_ACTION.search(clause) or READ_ONLY.search(clause))
-            if historical:
-                background, skipped = True, True
-                conditional = conditional or bool(HYPOTHETICAL.search(clause))
-                reported = reported or bool(re.search(r"转述|原话|引用|说[：:]|转达|写道|日志|说的是|例句", clause))
+            if (question or conditional or BACKGROUND.search(clause) or ASKING.search(clause)
+                    or NON_ACTION.search(clause) or GLOBAL_READ.search(clause)):
+                background = skipped = True
                 continue
             if background:
-                if not CURRENT.search(clause) or conditional or reported:
+                if not CURRENT.search(clause):
                     continue
                 background = False
             active.append(clause)
-        # Explicit conditionals cannot be turned into commands by a comma and 请.
-        conditional = False
-    return "，".join(active), skipped
+    return ", ".join(active), skipped
 
 
 def parse_drill(request):
@@ -788,47 +731,34 @@ def _parse_drill(request, scope):
     quotes = []
     def mask(m):
         literal = m[0][1:-1]
-        if literal in BUSINESSES or literal in ("编号", "序号", "流水号", "日期", "ID", "代码"):
-            return literal
         quotes.append(literal)
         return "\x01" + str(len(quotes)-1) + "\x02"
     require("\x01" not in request and "\x02" not in request, "invalid exercise delimiters")
     body = TITLE.sub(mask, request)
-    storage = re.sub(r"(?:不要|禁止|别|勿)(?:修改|改动|改|动|写入)(?:主版|正式版)", " ",
-                     NO_RELEASE.sub(" ", body))
+    storage = NO_RELEASE.sub(" ", body)
     blocked = ("NO_RETENTION" if NO_STORE.search(storage) else
                "READ_ONLY_REQUEST" if GLOBAL_READ.search(body) else None)
-    actionable = re.sub(r"(?:若|如果)(?:当前|本地|当前演练|本次演练)?(?:已获准|已授权|已获许可|已允许试做|有试做权限)(?:的话)?",
-                        "", body)
+    actionable = re.sub(r"\bif already (?:authorized|permitted|approved)\b", "", body, flags=re.I)
     scoped, hold = scope(actionable)
     blocked = blocked or hold
     live, skipped = current_clauses(scoped)
     embargo = NO_RELEASE.search(live)
     pause = PAUSE.search(NO_RELEASE.sub(" ", live))
     chosen, quote, options = direction_in(live)
-    attempt = TRY.search(live)
     deferred = bool(DEFER_TRIAL.search(live))
-    if deferred:
-        attempt = None
-        if pause and re.fullmatch(r"(?:别|不要|暂不|勿)(?:再|继续|做)?试", pause.group()):
-            pause = None
+    attempt = not deferred and TRY.search(live)
     limits = {k: m.group(0) for k, m in (("debug", pause), ("publish", embargo)) if m}
     if skipped and not (chosen or options or attempt or limits):
         blocked = blocked or "HISTORY_OR_DISCUSSION"
     samples = [quotes[int(m[1])] for m in QUOTE_TOKEN.finditer(live)]
-    sample = next((v for v in reversed(samples) if "," in v or "，" in v),
-                  samples[-1] if samples else None)
-    if not sample:
-        sample = next((part.strip() for part in re.findall(
-            r"(?:标题|名称)(?:是|为|用|写作|写|设为|[：:])\s*([^。；\n]{1,96})", live)
-                       if "," in part and not re.search(r"许可|授权|发布|试做|导出", part)), None)
+    sample = next((v for v in reversed(samples) if "," in v), samples[-1] if samples else None)
     return dict(body=body, live=live, sample=sample, chosen=chosen, change=quote, options=options,
                 limits=limits, trial=bool(attempt and not blocked and not options),
                 readonly=bool(blocked), reason=blocked or ("AMBIGUOUS_DIRECTION" if options else
                     "TRIAL_DEFERRED" if deferred else "NO_TRIAL_REQUEST" if not attempt else None),
-                explicit=bool(re.search(r"请记下|请记录|请登记|记下来|登记一下", live)),
-                method="csv" if re.search(r"正确|规范|标准|正规|识别引号|处理引号|csv\.(?:reader|DictReader)|"
-                                          r"CSV\s*(?:解析|库|读取器|读写器)|带引号感知|引号感知", live, re.I) else "split")
+                explicit=bool(re.search(r"\b(?:record|remember|log|save)\b", live, re.I)),
+                method="csv" if re.search(r"\b(?:standard csv|csv (?:reader|parser)|"
+                                          r"quote-aware|csv\.reader)\b", live, re.I) else "split")
 
 
 def export_trial(sample):
@@ -852,7 +782,7 @@ def drill(request, profile=DRILL_PROFILE):
     fallback = dict(scope="LOCAL_SYNTHETIC", capture="NONE", trial="NOT_RUN",
                     execution="NOT_GRANTED", release="NOT_GRANTED", real_clients="NOT_RUN")
     intent = parse_drill(request)
-    if re.search(r"不要查项目|不查项目|别查项目|不要调用|禁止调用|不调用工具", intent["body"]):
+    if NO_LOOKUP.search(intent["body"]):
         return dict(fallback, status="NO_LOOKUP", trial_reason="NO_LOOKUP_REQUEST")
     try:
         root, grant, pin = drill_profile(profile)
@@ -869,9 +799,9 @@ def drill(request, profile=DRILL_PROFILE):
     require(spec == sample_spec(name), "unconfirmed exercise baseline")
     view = log.show()
     obj, body, mode = "demo/export", intent["live"], grant["mode"]
-    explicit_limit = (intent["explicit"] and intent["limits"] and intent["reason"] != "NO_RETENTION"
-                      and not re.search(r"只聊|仅聊|讨论|假设|如果|只读|只问|[?？]", body)
-                      and bool(re.search(r"(?:请记下|请登记|请记录|记下来|登记一下).{0,5}(?:暂停|停止|先停|不发布|禁止发布)", body)))
+    explicit_limit = (intent["explicit"] and intent["limits"] and not intent["readonly"]
+                      and bool(re.search(r"\b(?:record|remember|log|save) (?:the )?"
+                                         r"(?:pause|stop|no release|do not publish)\b", body, re.I)))
     write = mode.startswith("CAPTURE") and (not intent["readonly"] or explicit_limit)
     drawn = []
     origin = "EXPLICIT" if intent["explicit"] else "REQUEST"
@@ -904,8 +834,8 @@ def drill(request, profile=DRILL_PROFILE):
     selected = intent["chosen"] if not intent["readonly"] and not explicit_limit else None
     trial = intent["trial"] and not explicit_limit
     trial_reason = "LIMIT_ONLY" if explicit_limit else intent["reason"]
-    if re.search(r"主版|正式版|生产版", body) and not re.search(
-            r"演示|预览|demo|主版(?:不|照旧|保持)|(?:不要|不|别)(?:修改|改动|改|动)主版", body, re.I):
+    if re.search(r"\b(?:main|production)\b", body, re.I) and not re.search(
+            r"\b(?:preview|demo|main unchanged|leave main alone|do not change main)\b", body, re.I):
         selected, trial, trial_reason = None, False, "OUTSIDE_PREVIEW"
     if view["state"]["closed_by"]:
         write, trial, trial_reason = False, False, "CLOSED"
@@ -914,15 +844,15 @@ def drill(request, profile=DRILL_PROFILE):
         if not goal:
             require(obj not in view["state"]["needs_review"].get("objects", {}),
                     "exercise goal needs verification")
-            emit("REGISTER", "registrar", "合成演示版导出两列", "export.json:" + spec_pin,
-                 writes=["preview"], invariants=["主版不变", "保留标题", "共两列"])
+            emit("REGISTER", "registrar", "Export two columns in the synthetic preview", "export.json:" + spec_pin,
+                 writes=["preview"], invariants=["Keep the main version unchanged", "Keep the title", "Two columns"])
         for action, quote in intent["limits"].items():
             if not current("limits", obj + ":" + action):
                 emit("LIMIT", "owner", quote, "request:" + ds.digest(quote), action=action)
         if selected and (not choice or old_field != selected):
             quote = intent["change"]
             if goal:
-                emit("GOAL", "registrar", "演示版第二列改为" + selected, "request:" + ds.digest(quote),
+                emit("GOAL", "registrar", "Change preview column two to " + selected, "request:" + ds.digest(quote),
                      ref=current("objects")["id"])
             emit("CHOOSE", "worker", selected + " · " + quote, "request:" + ds.digest(quote))
     limits = {row["action"]: row["text"] for row in view["state"]["history"]
@@ -935,11 +865,11 @@ def drill(request, profile=DRILL_PROFILE):
         prior = next((r for r in reversed(view["state"]["history"])
                       if r["kind"] == "START" and r["scoped_object"] == obj and r["active"]
                       and r["origin"] == "TOOL" and r["applicability"] == "MATCH"), None)
-        reuse = prior and re.search(r"同一|原样|相同|同样|原来|刚才|那条|再试|复验|重试", body)
+        reuse = prior and re.search(r"\b(?:same|previous|repeat|retry|retest|rerun)\b", body, re.I)
         title = intent["sample"] or (json.loads(prior["input"])["expected"][0] if reuse else spec["title"])
-        delimiter = "，" if "，" in title and "," not in title else ","
+        delimiter = ","
         sample = dict(method=intent["method"], delimiter=delimiter, field=field,
-                      expected=[title, spec["date"] if field == "日期" else spec["number"]])
+                      expected=[title, spec["date"] if field == "date" else spec["number"]])
         raw = json.dumps(sample, ensure_ascii=False, sort_keys=True)
         reason = None
         if not mode.endswith("TRIAL"):
@@ -952,23 +882,23 @@ def drill(request, profile=DRILL_PROFILE):
         elif not selected and obj in view["state"]["needs_review"].get("choices", {}):
             reason = "RECHECK_DIRECTION"
         elif any(r["kind"] == "START" and r.get("input") == raw and r["active"]
-                 for r in view["state"]["history"]) and not re.search(r"再试|再跑|复验|重试|重新", body):
+                 for r in view["state"]["history"]) and not re.search(r"\b(?:repeat|again|retry|rerun|retest)\b", body, re.I):
             reason = "CHECK_EXISTING_RESULT"
         if reason:
             outcome = reason
             if write and current("objects") and reason == "PAUSED":
-                emit("CHECK", "worker", "试验受限，未运行", "control:" + pin, outcome="BLOCKED",
+                emit("CHECK", "worker", "Trial blocked", "control:" + pin, outcome="BLOCKED",
                      evidence=json.dumps(dict(blocked_by=sorted(applicable), executed=False)))
         else:
             if write:
-                attempt = emit("START", "worker", "试做两列导出", "input:" + ds.digest(sample),
+                attempt = emit("START", "worker", "Try a two-column export", "input:" + ds.digest(sample),
                                action="debug", input=raw, condition=spec_pin)
             confirmed()
             require(log.show()["cursor"] == view["cursor"], "exercise changed before trial")
             proof = export_trial(sample)
             outcome = proof["verdict"]
             if write:
-                emit("RESULT", "worker", "导出往返校验", "output:" + ds.digest(proof),
+                emit("RESULT", "worker", "Check the export round trip", "output:" + ds.digest(proof),
                      ref=attempt, outcome=outcome, evidence=json.dumps(proof, ensure_ascii=False,
                                                                        sort_keys=True))
     confirmed()
@@ -979,21 +909,21 @@ def drill(request, profile=DRILL_PROFILE):
                and r["applicability"] == "MATCH"]
     last = results[-1] if results else None
     if answer["pending"]:
-        next_step = "先核清在途结果，不重复试做。"
+        next_step = "Check the pending result before retrying."
     elif "debug" in applicable or "all" in applicable:
-        next_step = "排错暂停，只能核对已有证据和建议，恢复须另获许可。"
+        next_step = "Debugging paused. Review existing evidence and suggestions only. Resuming requires approval."
     elif last and last["outcome"] == "FAIL":
-        next_step = "核对实际分列与预期的差异。获准后用能识别引号的 CSV 解析复验同一输入。"
+        next_step = "Compare actual and expected columns. Once authorized, retry the same input with a quote-aware CSV reader."
     elif last and last["outcome"] == "PASS":
-        next_step = "仅本次样例通过。先核对其他输入和验收缺口，未获发布许可。"
+        next_step = "This sample passed. Check other inputs and acceptance gaps. Release permission is still required."
     elif answer["active"]["choices"].get(obj):
-        next_step = "已有演示方向，尚未确认本次试验结果。获准后核对两列导出。"
+        next_step = "Preview choice recorded. Once authorized, verify the two-column export."
     else:
-        next_step = "只有合成基线，未查到当前选择或试验结论。"
+        next_step = "Synthetic baseline only. No current choice or trial outcome."
     if intent["reason"] in ("AWAITING_CONFIRMATION", "UNCLEAR_QUOTATION"):
-        next_step = "本次指令范围尚未确认，未登记或试做。已有的限制继续有效。"
+        next_step = "Request unclear. No writes or trial. Existing limits still apply."
     elif intent["options"]:
-        next_step = "请确认演示版第二列的最终选择。已明确的限制继续有效。"
+        next_step = "Confirm the second preview column. Existing limits still apply."
     return bounded(dict(answer, business=name, status="NEEDS_CLARIFICATION" if intent["options"] else "ANSWERED",
                 options=intent["options"], mode=mode, trial=outcome, proof=proof,
                 permissions=permissions,

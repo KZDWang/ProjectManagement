@@ -1,4 +1,4 @@
-"""Offline C tests. Every write goes into a new ignored fixture below this product."""
+"""Offline change checks. Every write goes into a new ignored fixture below this product."""
 import hashlib
 import json
 import os
@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
 import devstatus as ds
 import documents_demo
 import impact
@@ -85,7 +85,7 @@ class ImpactTests(unittest.TestCase):
         self.freeze()
         self.check()
         file = self.repo / "guide.md"
-        new = self.repo / "新文件\n一.txt"
+        new = self.repo / "new file\n1.txt"
         file.write_text("changed")
         new.write_text("new")
         r = self.check("UNREGISTERED_CHANGE", "UNREGISTERED_CHANGE", "STALE_EVIDENCE")
@@ -99,30 +99,30 @@ class ImpactTests(unittest.TestCase):
         self.check()
 
     def test_link_and_anchor_alone_block_even_with_current_results(self):
-        self.prepare({"guide.md": "[字段](rules.md#column)", "rules.md": "# column\n"})
+        self.prepare({"guide.md": "[field](rules.md#column)", "rules.md": "# column\n"})
         self.bind("guide.md", "markdown")
         self.bind("rules.md", "markdown")
         self.freeze()
         self.check()
         for ref, reason in [("rules.md#wrong", "MISSING_ANCHOR"), ("wrong.md", "UNDECLARED_REFERENCE"),
                             ("../private", "INVALID_LINK"), ("%2e%2e/other", "INVALID_LINK")]:
-            (self.repo / "guide.md").write_text("[说明](" + ref + ")")
+            (self.repo / "guide.md").write_text("[details](" + ref + ")")
             self.plan["changes"] = [dict(repo="app", path="guide.md", purposes=["spec"])]
             self.plan["dependencies"][0]["sha256"] = sha((self.repo / "guide.md").read_bytes())
             self.freeze()
             report = self.check(reason)
             self.assertEqual(report["issues"][0]["link"], ref)
             self.assertTrue(report["evidence"]["matching"])
-        (self.repo / "guide.md").write_text("[字段](rules.md#column)")
+        (self.repo / "guide.md").write_text("[field](rules.md#column)")
         self.plan["changes"] = []
         self.plan["dependencies"][0]["sha256"] = sha((self.repo / "guide.md").read_bytes())
         self.freeze()
         self.check()
 
     def test_ignored_indirect_dependency_deleted_or_rewritten(self):
-        self.prepare({"guide.md": "[next](two.md)", "two.md": "[data](表%201.csv)",
+        self.prepare({"guide.md": "[next](two.md)", "two.md": "[data](sheet-Δ%201.csv)",
                       ".gitignore": "*.csv\n"})
-        data = self.repo / "表 1.csv"
+        data = self.repo / "sheet-Δ 1.csv"
         data.write_text("a,b")
         self.bind("guide.md", "markdown")
         self.bind("two.md", "markdown")
@@ -202,7 +202,7 @@ class ImpactTests(unittest.TestCase):
         self.assertEqual(result["decision"]["state"], "PAUSED")
         self.assertEqual(result["prior_verification"]["verdict"], "FAIL")
         text = impact.summary(result)
-        for field in ("PAUSED", "FAIL", "不授予"):
+        for field in ("PAUSED", "FAIL", "grants no permission"):
             self.assertIn(field, text)
         (self.sample / "records/test.log").unlink()
         self.check("STALE_EVIDENCE")
@@ -569,7 +569,7 @@ class ImpactTests(unittest.TestCase):
 
     def test_unfamiliar_multi_level_project_and_change_ids(self):
         for project, task, folder in [("typekit", "LIB-84", "packages/core"),
-                                      ("站点", "内容-3", "站点 文档")]:
+                                      ("siteΩ", "content-3", "site docs")]:
             source = self.base / "samples" / project
             cfg = dict(root="samples/" + project, deny=["private"],
                        repositories={"main": {"root": folder}},

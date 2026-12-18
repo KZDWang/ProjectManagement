@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import devstatus as ds
 import portfolio
 
-DEMO = ds.BASE / ".local/portfolio-demo-v2"
+DEMO = ds.BASE / ".local/portfolio-demo-v3"
 
 
 def write(path, content):
@@ -57,7 +57,7 @@ def add_edge_examples(base, registry):
     for name in ("manuals", "lab"):
         if (base / name).exists() or (base / name).is_symlink():
             raise FileExistsError("example already exists")
-    docs = base / "manuals/文档 1"
+    docs = base / "manuals/Guides 1"
     init_repo(docs, {"docs/guide.md": "Missing required section\n"})
     add_receipt(base, registry, "manuals", "DOC-9", "FAIL", scope="task")
     write(docs / "notes.txt", "Untracked and out of scope\n")

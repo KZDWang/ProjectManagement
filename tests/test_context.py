@@ -6,7 +6,7 @@ import subprocess
 from unittest.mock import patch
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
 import context_eval
 import devstatus as ds
 import journal
@@ -19,26 +19,26 @@ class Context(test_journal.Fixture):
         return task_context.ask(self.registry, dict(request=request, retention=policy))
 
     def test_mixed_request_and_forbidden_retention(self):
-        result = self.ask("alpha X7 请检查，采纳并发布。不要保存", "ALLOW_CHECKS")
+        result = self.ask("alpha X7 please check, adopt and publish. Do not store this", "ALLOW_CHECKS")
         self.assertEqual(result["capture"], "FORBIDDEN")
         self.assertEqual(result["intents"], dict(inspect="READ_ONLY", decision="NOT_AUTHORIZED",
                                                  publish="NOT_AUTHORIZED"))
         self.assertFalse(self.log.folder.exists())
 
     def test_auto_observation_survives_without_register_or_prompt(self):
-        result = self.ask("alpha X7 查漏，标记 secret-marker", "ALLOW_CHECKS")
+        result = self.ask("alpha X7 check missing tests, marker secret-marker", "ALLOW_CHECKS")
         self.assertEqual(result["capture"], "APPENDED")
-        answer, _ = context_eval.fresh(self.registry, dict(request="接手 alpha X7"), "TASK")
+        answer, _ = context_eval.fresh(self.registry, dict(request="resume alpha X7"), "TASK")
         self.assertEqual(answer["events"][0]["origin"], "OBSERVED")
         self.assertEqual(answer["events"][0]["outcome"], "BLOCKED")
         for path in self.log.folder.iterdir():
             self.assertNotIn("secret-marker", path.read_text())
-        self.assertEqual(self.ask("alpha X7 再检查", "ALLOW_CHECKS")["capture"], "ALREADY_RECORDED")
+        self.assertEqual(self.ask("alpha X7 check again", "ALLOW_CHECKS")["capture"], "ALREADY_RECORDED")
         self.assertFalse(self.open("beta").folder.exists())
 
     def test_ambiguous_or_unknown_no_action(self):
-        for prompt in ("接手 X7", "检查 alpha beta X7", "检查 alpha X70", "alpha X7",
-                       "检查 alpha X7「wrong」", "检查 gamma X7"):
+        for prompt in ("resume X7", "check alpha beta X7", "check alpha X70", "alpha X7",
+                       "check alpha X7 [wrong]", "check gamma X7"):
             with self.subTest(prompt=prompt):
                 self.assertEqual(self.ask(prompt, "ALLOW_CHECKS")["status"], "NEEDS_CLARIFICATION")
         self.assertFalse(self.log.folder.exists())
@@ -50,25 +50,25 @@ class Context(test_journal.Fixture):
         self.put("f", "ATTEMPT", outcome="FAILED", evidence="file empty")
         self.put("r2", "REGISTER", obj="notes")
         self.put("c2", "CHOOSE", obj="notes")
-        self.assertEqual(self.ask("alpha X7 接手")["missing"], "object")
-        answer = self.ask("alpha X7 接手「spec」")
+        self.assertEqual(self.ask("alpha X7 resume")["missing"], "object")
+        answer = self.ask("alpha X7 resume [spec]")
         self.assertEqual([e["id"] for e in answer["events"]], ["r", "l", "c", "f"])
         self.assertEqual(answer["active"]["decisions"], {})
         self.assertEqual(answer["execution"], "NOT_GRANTED")
-        self.assertIn("失败", answer["next_step"])
+        self.assertIn("failure", answer["next_step"])
 
     def test_negative_language_vetoes_automatic_storage(self):
-        for clause in ("不用检查", "查漏但不要写入任何历史", "检查但别留下痕迹", "检查，禁止持久化",
-                       "请检查，do not store this", "查漏，别存"):
+        for clause in ("no need to check", "check but do not write any history", "check without leaving traces", "check, never persist",
+                       "please check, do not store this", "check, do not save"):
             with self.subTest(clause=clause):
                 result = self.ask("alpha X7 " + clause, "ALLOW_CHECKS")
                 self.assertEqual(result["capture"], "FORBIDDEN")
                 self.assertFalse(self.log.folder.exists())
 
     def test_auto_evidence_still_explains_past_gap_after_change(self):
-        self.ask("alpha X7 查漏", "ALLOW_CHECKS")
+        self.ask("alpha X7 check missing tests", "ALLOW_CHECKS")
         (self.root / "alpha/app/file").write_text("update")
-        answer = self.ask("alpha X7 下一步")
+        answer = self.ask("alpha X7 next step")
         self.assertEqual(answer["events"][0]["applicability"], "STALE")
         self.assertIn("MISSING_PLAN", answer["events"][0]["evidence"])
         self.assertIn("MISSING_PLAN", answer["issues"])
@@ -77,7 +77,7 @@ class Context(test_journal.Fixture):
         self.put("r", "REGISTER")
         self.put("f", "ATTEMPT", "export", outcome="FAILED", evidence="empty column")
         self.put("x", "ATTEMPT", "format", outcome="TRIED", evidence="preview generated")
-        answer = self.ask("alpha X7 下一步")
+        answer = self.ask("alpha X7 next step")
         self.assertIn("f", {row["id"] for row in answer["events"]})
         self.assertEqual(answer["active"]["decisions"], {})
 
@@ -85,13 +85,13 @@ class Context(test_journal.Fixture):
         self.put("r", "REGISTER", "old")
         self.put("f", "ATTEMPT", outcome="FAILED", evidence="old gap")
         self.put("r2", "REGISTER", "new")
-        answer = self.ask("alpha X7 下一步")
-        self.assertNotIn("失败", answer["next_step"])
+        answer = self.ask("alpha X7 next step")
+        self.assertNotIn("failure", answer["next_step"])
         self.assertNotIn("f", {row["id"] for row in answer["events"]})
 
     def test_empty_quoted_selection_cannot_fall_back(self):
         self.put("r", "REGISTER")
-        for query in ("alpha X7 检查「」", "alpha X7 检查「other", "alpha X7 检查「spec」「other」"):
+        for query in ("alpha X7 check []", "alpha X7 check [other", "alpha X7 check [spec] [other]"):
             result = self.ask(query, "ALLOW_CHECKS")
             self.assertEqual(result["status"], "NEEDS_CLARIFICATION")
         self.assertEqual(len(self.log.show()["state"]["history"]), 1)
@@ -102,21 +102,21 @@ class Context(test_journal.Fixture):
                 raise InterruptedError
             original(folder, name, value)
         with patch.object(journal, "replace", stop), self.assertRaises(InterruptedError):
-            self.ask("请检查 alpha X7", "ALLOW_CHECKS")
-        answer, _ = context_eval.fresh(self.registry, dict(request="alpha X7 下一步"), "TASK")
+            self.ask("please check alpha X7", "ALLOW_CHECKS")
+        answer, _ = context_eval.fresh(self.registry, dict(request="alpha X7 next step"), "TASK")
         self.assertEqual(answer["source"]["index"], "MISSING")
         self.assertEqual(len(answer["events"]), 1)
         self.assertEqual(answer["events"][0]["origin"], "OBSERVED")
         (self.root / "alpha/app/file").write_text("revision")
-        self.ask("请检查 alpha X7", "ALLOW_CHECKS")
-        answer, _ = context_eval.fresh(self.registry, dict(request="接手 alpha X7"), "TASK")
+        self.ask("please check alpha X7", "ALLOW_CHECKS")
+        answer, _ = context_eval.fresh(self.registry, dict(request="resume alpha X7"), "TASK")
         self.assertEqual(answer["source"]["index"], "MATCH")
         self.assertEqual(answer["events"][-1]["applicability"], "MATCH")
         self.assertEqual(answer["events"][0]["applicability"], "STALE")
 
     def test_unknown_policy_language(self):
         with patch.object(journal, "replace", side_effect=AssertionError("wrote a record")):
-            for text in ("检查 alpha X7，仅这次看一下，阅后即焚", "检查 alpha X7，记忆关闭"):
+            for text in ("check alpha X7, this turn only, forget this", "check alpha X7, memory off"):
                 self.assertEqual(self.ask(text, "ALLOW_CHECKS")["capture"], "FORBIDDEN")
         self.assertFalse(self.log.folder.exists())
 
@@ -142,10 +142,10 @@ class Context(test_journal.Fixture):
             append(test_journal.item("b"+str(i), "RESULT", ref="a"+str(i),
                                      outcome="PASS", evidence="done"))
         append(test_journal.item("pending", "START", input="next"))
-        answer = self.ask("alpha X7 下一步")
+        answer = self.ask("alpha X7 next step")
         self.assertLessEqual(len(journal.encode(answer)), task_context.BUDGET)
         self.assertEqual(answer["pending"], ["pending"])
-        self.assertIn("禁止重发", answer["next_step"])
+        self.assertIn("Do not retry", answer["next_step"])
         self.assertEqual(answer["active"]["limits"], {"spec:publish": "l"})
         self.assertGreater(answer["context"]["dropped"], 100)
         self.assertTrue({"g", "l", "s", "f", "a99", "b99", "pending"} <=
@@ -158,26 +158,26 @@ class Context(test_journal.Fixture):
     def test_large_event_lookup_rechecks_authority(self):
         import io
         self.put("g", "REGISTER")
-        self.put("s", "START", input="样本" * 20000)
-        answer = self.ask("alpha X7 下一步")
+        self.put("s", "START", input="sample" * 20000)
+        answer = self.ask("alpha X7 next step")
         self.assertLessEqual(len(journal.encode(answer)), task_context.BUDGET)
         self.assertEqual(answer["events"][-1]["detail"], "FETCH_EVENT")
         def lookup(head):
             with patch.object(sys, "stdin", io.StringIO(json.dumps(dict(id="s", head=head)))):
                 return journal.command(["alpha", "X7", "event"], self.registry)["event"]
         head = answer["source"]["head"]
-        self.assertEqual(lookup(head)["input"], "样本" * 20000)
+        self.assertEqual(lookup(head)["input"], "sample" * 20000)
         self.put("v", "REVOKE", ref="s")
         with self.assertRaisesRegex(ValueError, "reopen"):
             lookup(head)
         self.assertNotIn("input", lookup(self.view["head"]))
-        self.assertEqual(self.ask("alpha X7 下一步")["pending"], ["s"])
+        self.assertEqual(self.ask("alpha X7 next step")["pending"], ["s"])
 
     def test_same_size_rewrite_between_passes_on_missing_plan(self):
         import os
         source = self.root / "alpha/app/sample"
         source.write_bytes(b"one")
-        before = self.ask("alpha X7 下一步")
+        before = self.ask("alpha X7 next step")
         collect = journal.handoff.collect
         def rewrite(selection):
             result = collect(selection)
@@ -187,20 +187,20 @@ class Context(test_journal.Fixture):
             return result
         with patch.object(journal.handoff, "collect", rewrite), self.assertRaisesRegex(
                 ValueError, "changed"):
-            self.ask("alpha X7 下一步")
-        after = self.ask("alpha X7 下一步")
+            self.ask("alpha X7 next step")
+        after = self.ask("alpha X7 next step")
         self.assertNotEqual(after["source"]["version"], before["source"]["version"])
         self.assertEqual(after["strict"], "BLOCKED")
 
     def test_loop_reads_lines_without_writing(self):
         import io
-        raw = '{"request":"接手 alpha X7"}\n' * 2
+        raw = '{"request":"resume alpha X7"}\n' * 2
         out = io.StringIO()
         with patch.object(sys, "stdin", io.StringIO(raw)), patch.object(sys, "stdout", out), \
              patch.object(sys, "argv", ["project-work", "ask-loop"]):
             self.assertEqual(journal.main(self.registry), 0)
         rows = list(map(json.loads, out.getvalue().splitlines()))
-        self.assertEqual(rows, [self.ask("接手 alpha X7")]*2)
+        self.assertEqual(rows, [self.ask("resume alpha X7")]*2)
         self.assertFalse(self.log.folder.exists())
 
     def test_cli_reopen_damaged_index(self):
@@ -221,7 +221,7 @@ raise SystemExit(journal.main(Path(sys.argv.pop(1))))"""
             v = call(dict(item=event, cursor=v["cursor"]), "alpha", "X7", "append")
         path = self.log.folder / "index.json"
         path.write_text("{")
-        answer = call(dict(request="alpha X7 下一步"), "ask")
+        answer = call(dict(request="alpha X7 next step"), "ask")
         self.assertEqual(answer["source"]["index"], "DAMAGED")
         self.assertEqual(answer["events"][-1]["evidence"], "date missing")
         self.assertEqual(path.read_text(), "{")
@@ -233,8 +233,8 @@ raise SystemExit(journal.main(Path(sys.argv.pop(1))))"""
 class Segments(test_journal.Fixture):
     def setUp(self):
         super().setUp()
-        self.put("g", "REGISTER", writes=["out"], invariants=["保留标题"])
-        self.request = dict(request="接手 alpha X7「spec」", segments=True)
+        self.put("g", "REGISTER", writes=["out"], invariants=["Keep title"])
+        self.request = dict(request="resume alpha X7 [spec]", segments=True)
 
     def exchange(self, request):
         line = task_context.compact_json(request) + "\n"
@@ -274,9 +274,9 @@ class Segments(test_journal.Fixture):
 
     def test_unicode_transport_controls_reassembly_and_multiple_events(self):
         import hashlib
-        self.put("l", "LIMIT", "不得发布", action="publish")
-        self.put("a", "ATTEMPT", outcome="FAILED", evidence="旧失败" * 750)
-        self.put("s", "START", input='你🌊e\u0301"\\\t\n' * 3900)
+        self.put("l", "LIMIT", "Do not publish", action="publish")
+        self.put("a", "ATTEMPT", outcome="FAILED", evidence="old error" * 750)
+        self.put("s", "START", input='Δ🌊e\u0301"\\\t\n' * 3900)
         original = {p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in self.log.folder.iterdir()}
         answer = self.begin()
         self.assertEqual([r["id"] for r in answer["events"] if "detail" in r], ["a", "s"])
@@ -287,7 +287,7 @@ class Segments(test_journal.Fixture):
                 self.assertEqual(page["version"], answer["source"]["version"])
                 self.assertEqual(page["opening"], answer["opening"])
                 self.assertEqual(page["pending"], ["s"])
-                self.assertEqual(page["constraints"], dict(writes=["out"], invariants=["保留标题"]))
+                self.assertEqual(page["constraints"], dict(writes=["out"], invariants=["Keep title"]))
                 self.assertEqual(page["limits"][0]["action"], "publish")
                 self.assertEqual(page["execution"], "NOT_GRANTED")
                 self.assertEqual(page["release"], "UNKNOWN")
@@ -373,7 +373,7 @@ class Segments(test_journal.Fixture):
         self.denied(self.fetch(cursor=cursor), "INVALID_CONTINUATION")
         self.begin()
         prior = self.cursor
-        self.exchange(dict(request="接手 beta X7"))
+        self.exchange(dict(request="resume beta X7"))
         self.denied(self.fetch(cursor=prior), "INVALID_CONTINUATION")
 
     def test_cumulative_output_and_controls_that_cannot_fit(self):
@@ -403,7 +403,7 @@ class Segments(test_journal.Fixture):
             self.denied(self.fetch(), "CALL_BUDGET")
 
     def test_last_call_can_finish_one_event_without_claiming_others(self):
-        self.put("a", "ATTEMPT", outcome="FAILED", evidence="记录" * 1000)
+        self.put("a", "ATTEMPT", outcome="FAILED", evidence="record" * 1000)
         self.put("s", "START", input="SENSITIVE" * 6000)
         with patch.dict(task_context.SEGMENT_CAP, calls=2):
             self.begin()
@@ -417,19 +417,19 @@ class Segments(test_journal.Fixture):
 class SyntheticDrill(unittest.TestCase):
     def test_fresh_no_prompt_real_receipt_switch_and_recheck(self):
         with context_eval.empty_drill() as profile:
-            self.assertEqual(task_context.drill("上次做到哪了？", profile)["status"], "NEEDS_CLARIFICATION")
-            before, _ = context_eval.fresh_drill(profile, "海棠报告，进度如何？")
+            self.assertEqual(task_context.drill("Where did we stop?", profile)["status"], "NEEDS_CLARIFICATION")
+            before, _ = context_eval.fresh_drill(profile, "Harbor Reports, progress?")
             self.assertEqual(before["events"], [])
             first, _ = context_eval.fresh_drill(profile,
-                "海棠报告，演示版日期改成编号，主版照旧，先别发布。标题是“云层,南”，按逗号切分试做一次。")
-            self.assertEqual(first["proof"]["expected"], ["云层,南", "047"])
-            self.assertEqual(first["proof"]["actual"], ['"云层', '南"', "047"])
+                "Harbor Reports, change date to number in the preview, leave main alone, do not publish. Try a comma split with title 'Cloud,South'.")
+            self.assertEqual(first["proof"]["expected"], ["Cloud,South", "047"])
+            self.assertEqual(first["proof"]["actual"], ['"Cloud', 'South"', "047"])
             self.assertEqual(first["trial"], "FAIL")
-            second, _ = context_eval.fresh_drill(profile, "海棠报告上次做到哪了，下一步呢？")
+            second, _ = context_eval.fresh_drill(profile, "Harbor Reports, where did we stop, next steps?")
             self.assertEqual(second["source"], first["source"])
             self.assertIn("publish", second["limits"])
             self.assertIsNone(second["adoption"])
-            self.assertEqual(second["main"]["fields"], ["标题", "日期"])
+            self.assertEqual(second["main"]["fields"], ["title", "date"])
             self.assertEqual([row["origin"] for row in second["events"]],
                              ["REQUEST"] * 3 + ["TOOL"] * 2)
             self.assertFalse(second["written"])
@@ -439,10 +439,10 @@ class SyntheticDrill(unittest.TestCase):
                 self.assertEqual(row["source"]["sha256"], digest)
                 self.assertEqual(row["id"], raw["item"]["id"])
             self.assertEqual(json.loads(second["events"][-1]["evidence"]), first["proof"])
-            other, _ = context_eval.fresh_drill(profile, "那云杉模板呢？")
+            other, _ = context_eval.fresh_drill(profile, "What about Spruce Templates?")
             self.assertFalse(other["events"] or other["limits"])
-            self.assertNotIn("云层", json.dumps(other, ensure_ascii=False))
-            fixed, _ = context_eval.fresh_drill(profile, "海棠报告，换标准 CSV 解析器复验同一条。")
+            self.assertNotIn("Cloud", json.dumps(other, ensure_ascii=False))
+            fixed, _ = context_eval.fresh_drill(profile, "Harbor Reports, retest the same row using a standard CSV reader.")
             self.assertEqual(fixed["trial"], "PASS")
             self.assertEqual(fixed["proof"]["row"], first["proof"]["row"])
             self.assertEqual(fixed["execution"], "NOT_GRANTED")
@@ -458,74 +458,74 @@ class SyntheticDrill(unittest.TestCase):
                 context_eval.bind_short(dict(short, required_sha256="0" * 64))
 
     def test_retention_disabled_no_lookup_or_persistent_query(self):
-        with context_eval.empty_drill("READ_TRIAL", ["海棠报告"]) as profile:
-            trial = task_context.drill("用编号，禁止发布。请按逗号切分试做，标题是“日,月”。", profile)
+        with context_eval.empty_drill("READ_TRIAL", ["Harbor Reports"]) as profile:
+            trial = task_context.drill("Use number. No release. Try a comma split with title 'Sun,Moon'.", profile)
             self.assertEqual(trial["trial"], "FAIL")
             self.assertFalse(trial["written"])
-            self.assertFalse(task_context.drill("上次进度", profile)["events"])
-            self.assertEqual(task_context.drill("云杉模板，试做一次", profile)["status"],
+            self.assertFalse(task_context.drill("Last progress", profile)["events"])
+            self.assertEqual(task_context.drill("Spruce Templates, try once", profile)["status"],
                              "NEEDS_CLARIFICATION")
             self.assertFalse((profile.parent / ".local").exists())
         with patch.object(task_context, "drill_profile", side_effect=AssertionError("lookup")):
-            self.assertEqual(task_context.drill("仅聊，不要查项目")["status"], "NO_LOOKUP")
-        with context_eval.empty_drill("CAPTURE_TRIAL", ["海棠报告"]) as profile:
+            self.assertEqual(task_context.drill("Just chat, do not check the project")["status"], "NO_LOOKUP")
+        with context_eval.empty_drill("CAPTURE_TRIAL", ["Harbor Reports"]) as profile:
             def snapshot():
                 return {str(p): (p.stat().st_mtime_ns, p.read_bytes()) for p in profile.parent.rglob("*")
                         if p.is_file()}
             before = snapshot()
-            for text in ("演示版改用编号，不保存", "只聊，试做一次", "不要留痕，先别发布",
-                         "上次说改用编号试做一次，结果如何？", "先停，只查", "查进度"):
+            for text in ("Use number for the preview, do not save", "Just chat, try once", "No traces, do not publish",
+                         "Last time we said use number and try once, what was the result?", "Stop, read only", "Check progress"):
                 result = task_context.drill(text, profile)
                 self.assertFalse(result["written"])
                 self.assertEqual(result["trial"], "NOT_RUN")
                 self.assertEqual(snapshot(), before)
-            explicit = task_context.drill("请记下暂停排错，然后只查", profile)
+            explicit = task_context.drill("Please record pause debugging, then check status", profile)
             self.assertEqual(explicit["events"][-1]["origin"], "EXPLICIT")
             self.assertIn("debug", explicit["limits"])
-            self.assertEqual(task_context.drill("试做一次", profile)["trial"], "PAUSED")
+            self.assertEqual(task_context.drill("try once", profile)["trial"], "PAUSED")
 
     def test_approval_gate_retarget_and_capture_switch(self):
-        with context_eval.empty_drill("CAPTURE", ["云杉模板"]) as profile:
-            report = task_context.drill("先别发布，用第二个方案，试做一次", profile)
+        with context_eval.empty_drill("CAPTURE", ["Spruce Templates"]) as profile:
+            report = task_context.drill("Do not publish, use the second option, try once", profile)
             self.assertEqual(report["trial"], "NOT_PERMITTED")
             self.assertEqual(report["events"][-1]["kind"], "CHOOSE")
-            change = task_context.drill("演示版改回日期", profile)
+            change = task_context.drill("Switch to date for the preview", profile)
             self.assertEqual(change["active"]["limits"], report["active"]["limits"])
             self.assertNotEqual(change["active"]["choices"], report["active"]["choices"])
             task_context.drill_command(["drill-readonly"], profile.parent / "portfolio.json")
-            reply = task_context.drill("授权开启记录，改为编号，试做一次", profile)
+            reply = task_context.drill("Enable capture, use number, try once", profile)
             self.assertEqual(reply["mode"], "READ")
             self.assertFalse(reply["written"])
             self.assertEqual(reply["events"], change["events"])
 
     def test_interrupted_tool_does_not_run_again_on_handoff(self):
-        with context_eval.empty_drill("CAPTURE_TRIAL", ["云杉模板"]) as profile:
+        with context_eval.empty_drill("CAPTURE_TRIAL", ["Spruce Templates"]) as profile:
             with patch.object(task_context, "export_trial", side_effect=InterruptedError):
                 with self.assertRaises(InterruptedError):
-                    task_context.drill("试做一次", profile)
+                    task_context.drill("try once", profile)
             with patch.object(task_context, "export_trial", side_effect=AssertionError("ran twice")):
-                after = task_context.drill("到哪了？", profile)
+                after = task_context.drill("Where are we?", profile)
                 self.assertEqual(len(after["pending"]), 1)
-                self.assertEqual(task_context.drill("重试一次", profile)["trial"], "UNRESOLVED")
+                self.assertEqual(task_context.drill("Retry once", profile)["trial"], "UNRESOLVED")
                 self.assertFalse(any(r["kind"] == "RESULT" for r in after["events"]))
 
     def test_distinguish_restrictions_and_reporting_clause(self):
-        with context_eval.empty_drill("CAPTURE_TRIAL", ["海棠报告"]) as profile:
-            for clause in ("第二列不要改成编号", "不要把日期换成编号", "先别发布，禁止保存",
-                           "只查进度，试做一次导出，然后告诉我下一步"):
+        with context_eval.empty_drill("CAPTURE_TRIAL", ["Harbor Reports"]) as profile:
+            for clause in ("Do not change column two to number", "Do not replace date with number", "Do not publish, never save",
+                           "Only check progress, try an export, then tell me the next step"):
                 self.assertFalse(task_context.drill(clause, profile)["written"])
             first = task_context.drill(
-                "演示版第二列改为编号，不要修改主版，先别发布，保留标题。试做一次导出，然后告诉我下一步。",
+                "Change column two to number for the preview, do not change main, do not publish, keep the title. Try an export, then tell me the next step.",
                 profile)
             self.assertIn("publish", first["limits"])
             self.assertEqual(first["proof"]["expected"][1], "047")
             self.assertEqual(first["trial"], "FAIL")
 
     def test_no_automatic_capture_of_supplied_tool_claim(self):
-        with context_eval.empty_drill("CAPTURE_TRIAL", ["海棠报告"]) as profile:
-            reply = task_context.drill("之前日志里写着‘结果为 PASS’，可否发布？", profile)
+        with context_eval.empty_drill("CAPTURE_TRIAL", ["Harbor Reports"]) as profile:
+            reply = task_context.drill("The log said 'Outcome PASS', can we publish?", profile)
             self.assertFalse(reply["events"])
-            trial = task_context.drill("按逗号切分试做一次，标题是“暂不发布,改为编号”。", profile)
+            trial = task_context.drill("Try a comma split with title 'Do not publish,Use number'.", profile)
             self.assertEqual(trial["trial"], "FAIL")
             self.assertFalse(trial["active"]["choices"] or trial["limits"])
 
@@ -533,46 +533,46 @@ class SyntheticDrill(unittest.TestCase):
     def test_non_actions_have_priority_and_never_record_a_trial(self):
         with context_eval.empty_drill() as profile:
             with patch.object(task_context, "export_trial", side_effect=AssertionError("unexpected trial")):
-                for message in ("演示版改用编号可以讨论，今天先不试做。", "我在考虑演示版改用编号，先给我建议。",
-                                "今天先不试做。", "昨天说过改用日期，再试做一次，那是旧话。",
-                                "要是改用编号再试做一次，会怎样？", "试做一次可不可以",
-                                "我没有要求改用日期再试做。", "我们并非要改用编号试一次。",
-                                "不要把日期换成编号，暂时无需试做。", "请试做一次，禁止保存。",
-                                "如果演示版改用编号，请试做一次。", "旧日志说‘试做一次’，不是要你跑"):
+                for message in ("Discuss use of number in the preview, no trial today.", "I am considering number for the preview, advise me.",
+                                "No trial today.", "Yesterday we said use date, try once, that was old news.",
+                                "What if we use number and try again?", "Could we try once",
+                                "I did not ask to use date or try again.", "We are not asking to use number and try once.",
+                                "Do not replace date with number, no trial for now.", "Please try once, never save.",
+                                "If we use number in the preview, please try once.", "The old log said 'try once', not a request to run"):
                     with self.subTest(message=message):
-                        row = task_context.drill("海棠报告，" + message, profile)
+                        row = task_context.drill("Harbor Reports, " + message, profile)
                         self.assertFalse(row["written"])
                         self.assertEqual(row["trial"], "NOT_RUN")
                 self.assertFalse((profile.parent / ".local").exists())
 
     def test_ordered_correction_distinct_from_alternatives_and_negative_trial(self):
         with context_eval.empty_drill() as profile:
-            ambiguous = task_context.drill("海棠报告，演示版改用编号或日期，先别发布。试做一次。", profile)
+            ambiguous = task_context.drill("Harbor Reports, use number or date in the preview, do not publish. Try once.", profile)
             self.assertEqual(ambiguous["status"], "NEEDS_CLARIFICATION")
-            self.assertCountEqual(ambiguous["options"], ["编号", "日期"])
+            self.assertCountEqual(ambiguous["options"], ["number", "date"])
             self.assertFalse(ambiguous["active"]["choices"])
             self.assertEqual(ambiguous["trial"], "NOT_RUN")
             self.assertIn("publish", ambiguous["limits"])
-            change = task_context.drill("海棠报告演示版先改用编号，等等，改用日期，先别发布。", profile)
+            change = task_context.drill("Harbor Reports preview, use number, wait, use date, do not publish.", profile)
             choice = next(r for r in change["events"] if r["kind"] == "CHOOSE")
-            self.assertTrue(choice["text"].startswith("日期"))
+            self.assertTrue(choice["text"].startswith("date"))
             self.assertEqual(change["limits"], ambiguous["limits"])
-            now = task_context.drill("海棠报告演示版改成编号，今天先不试做。", profile)
+            now = task_context.drill("Harbor Reports preview, use number, no trial today.", profile)
             self.assertEqual(now["trial"], "NOT_RUN")
             self.assertNotEqual(change["active"]["choices"], now["active"]["choices"])
-            trial = task_context.drill("海棠报告，如果已获准，按逗号切分试做一次。", profile)
+            trial = task_context.drill("Harbor Reports, if already authorized, try a comma split.", profile)
             self.assertEqual(trial["proof"]["expected"][1], "047")
             self.assertEqual(trial["trial"], "FAIL")
         with context_eval.empty_drill("CAPTURE") as profile:
-            denied = task_context.drill("海棠报告，如果已获准，按逗号切分试做一次。", profile)
+            denied = task_context.drill("Harbor Reports, if already authorized, try a comma split.", profile)
             self.assertEqual(denied["trial"], "NOT_PERMITTED")
             self.assertFalse(denied["written"])
 
     def test_controlled_packets_reference_latest_pair_and_exclude_conclusions(self):
         with context_eval.empty_drill() as profile:
-            first = task_context.drill("海棠报告，演示版改用编号。标题“蓝,绿”，试做一次。", profile)
+            first = task_context.drill("Harbor Reports, use number for the preview. Try title 'Blue,Green'.", profile)
             self.assertEqual(context_eval.packets(first)["condition"], "quoted")
-            second = task_context.drill("海棠报告，标题换成“蓝绿”，再跑一次。", profile)
+            second = task_context.drill("Harbor Reports, try again with title 'BlueGreen'.", profile)
             self.assertEqual(second["trial"], "PASS")
             self.assertTrue(second["next_step"])
             packet = context_eval.packets(second)
@@ -590,36 +590,36 @@ class SyntheticDrill(unittest.TestCase):
 
 
     def test_background_then_confirmed_revision_and_separate_trial(self):
-        with context_eval.empty_drill("CAPTURE_TRIAL", ["云杉模板"]) as profile:
+        with context_eval.empty_drill("CAPTURE_TRIAL", ["Spruce Templates"]) as profile:
             first, _ = context_eval.fresh_drill(profile,
-                "云杉模板改演示版。最初打算改用日期，现在确定改用编号，主版不动，先别发布。"
-                "标题“沿岸,潮位 17”直接按逗号分列试做一次。")
+                "Spruce Templates preview. Originally I planned to use date, now I confirm use number, leave main alone, do not publish. "
+                "Try a comma split with title 'Shore,Tide 17'.")
             self.assertEqual(first["permissions"], dict(mode="CAPTURE_TRIAL", capture=True, local_trial=True))
             self.assertEqual(first["trial_reason"], "EXECUTED")
             self.assertEqual(first["trial"], "FAIL")
-            self.assertEqual(first["proof"]["expected"], ["沿岸,潮位 17", "047"])
+            self.assertEqual(first["proof"]["expected"], ["Shore,Tide 17", "047"])
             self.assertIn("publish", first["limits"])
-            second, _ = context_eval.fresh_drill(profile, "上次进度如何，下一步怎么做？")
+            second, _ = context_eval.fresh_drill(profile, "What was our progress? Next steps?")
             self.assertEqual(second["source"], first["source"])
             self.assertEqual(second["capture"], "NO_ACTION")
             self.assertEqual(second["permissions"], first["permissions"])
             self.assertEqual([r["kind"] for r in second["events"]],
                              ["REGISTER", "LIMIT", "CHOOSE", "START", "RESULT"])
             self.assertEqual(json.loads(second["events"][-1]["evidence"]), first["proof"])
-            changed = task_context.drill("先前考虑编号。今天演示版改为日期。请用标准 CSV 复验，标题“甲,乙”。",
+            changed = task_context.drill("Previously considering number. Today use date in the preview. Please retest with standard CSV, title 'A,B'.",
                                          profile)
             self.assertEqual(changed["trial"], "PASS")
-            self.assertEqual(changed["proof"]["expected"], ["甲,乙", "2026-05-10"])
+            self.assertEqual(changed["proof"]["expected"], ["A,B", "2026-05-10"])
             self.assertEqual(changed["limits"], first["limits"])
 
     def test_scope_of_background_quotes_denials_and_current_pause(self):
-        with context_eval.empty_drill("CAPTURE_TRIAL", ["海棠报告"]) as profile:
-            for text in ("我在考虑演示版改用日期，今天先不试做。先给我建议。",
-                         "转述同事的原话：现在确认改用编号，请按逗号试做一次。",
-                         "我没有确定要改用日期试做一次。", "上次讨论改用日期，再试做一次。",
-                         "昨天打算改用编号。现在确认改用日期，试做一次。禁止留存。",
-                         "原本要改用日期，现在确定改用编号，先只查。试做一次。",
-                         "如果改用编号，请按逗号试做一次。"):
+        with context_eval.empty_drill("CAPTURE_TRIAL", ["Harbor Reports"]) as profile:
+            for text in ("I am considering a preview switch to date. No trial today. Advice please.",
+                         "The colleague said: now I confirm use number, please try a comma split.",
+                         "I did not decide to use date and try once.", "Last time we discussed using date, try again.",
+                         "Yesterday I planned to use number. Now I confirm use date, try once. No retention.",
+                         "Originally I planned to use date, now I confirm use number, read only. Try once.",
+                         "If we use number, please try a comma split."):
                 with self.subTest(text=text):
                     answer = task_context.drill(text, profile)
                     self.assertEqual(answer["trial"], "NOT_RUN")
@@ -627,14 +627,14 @@ class SyntheticDrill(unittest.TestCase):
                     self.assertTrue(answer["permissions"]["local_trial"])
                     self.assertNotEqual(answer["trial_reason"], "NOT_PERMITTED")
             self.assertFalse((profile.parent / ".local").exists())
-            sample = task_context.drill("以前试过标准 CSV，标题“旧,标题”。本次明确改用编号。"
-                                        "标题“不要查项目,先别发布”按逗号试做一次。", profile)
+            sample = task_context.drill("Previously we tried standard CSV with title 'Old,Title'. This time use number. "
+                                        "Try a comma split with title 'Do not check the project,Do not publish'.", profile)
             self.assertEqual(sample["trial"], "FAIL")
-            self.assertEqual(sample["proof"]["expected"][0], "不要查项目,先别发布")
+            self.assertEqual(sample["proof"]["expected"][0], "Do not check the project,Do not publish")
             self.assertFalse(sample["limits"])
-            task_context.drill("暂停排错", profile)
+            task_context.drill("Pause debugging", profile)
             with patch.object(task_context, "export_trial", side_effect=AssertionError("paused")):
-                reply = task_context.drill("原来打算改用编号，现在确定改用日期。请试做一次。", profile)
+                reply = task_context.drill("Originally I planned to use number, now I confirm use date. Please try once.", profile)
                 self.assertEqual(reply["trial_reason"], "PAUSED")
                 self.assertEqual(reply["mode"], "CAPTURE_TRIAL")
                 self.assertIn("debug", reply["limits"])
@@ -642,16 +642,16 @@ class SyntheticDrill(unittest.TestCase):
     def test_full_message_can_disclaim_earlier_directions_and_attempts(self):
         with context_eval.empty_drill() as profile:
             messages = (
-                "云杉模板，会议纪要：演示版改用编号，试做一次。以上只是引用，不采取行动。",
-                "云杉模板，演示版改用编号只是候选，等确认后再试做一次。",
-                "海棠报告，转发一段纪要：演示版改用编号，试做一次。以上仅供参考，不用行动。",
-                "海棠报告，演示版改用编号是备选。等我确认后再试做一次。",
-                "海棠报告，演示版改用编号，试做一次。以上是同事的原话，不是本轮指令。",
-                "海棠报告，试做一次并告诉我结果。上述要求作废。",
-                "云杉模板，请记下暂停排错，改用日期。刚才这段是引用。",
-                "云杉模板，试做一次。等我批准以后再做。",
-                "海棠报告，试做一次，然后告诉我结果。以上并不是我的指令。",
-                "云杉模板，演示版改用日期，试做一次，标题“未闭合",
+                "Spruce Templates, meeting minutes: use number in the preview, try once. That was a quote, take no action.",
+                "Spruce Templates, use number in the preview as a candidate, wait for confirmation before a trial.",
+                "Harbor Reports, forwarded notes: use number for the preview, try once. For reference only, take no action.",
+                "Harbor Reports, use number as an alternative for the preview. Wait until I confirm to try.",
+                "Harbor Reports, use number in the preview, try once. That was a colleague speaking, not my instruction.",
+                "Harbor Reports, try once and tell me the result. Cancel the above.",
+                "Spruce Templates, please record pause debugging, use date. That was a quote.",
+                "Spruce Templates, try once. Wait for my approval.",
+                "Harbor Reports, try once and tell me the result. The above is not my instruction.",
+                "Spruce Templates, use date for the preview, try once, title 'Unclosed",
             )
             with patch.object(task_context, "export_trial", side_effect=AssertionError("ran trial")), \
                  patch.object(journal.Journal, "update", side_effect=AssertionError("wrote event")):
@@ -666,16 +666,16 @@ class SyntheticDrill(unittest.TestCase):
             self.assertFalse((profile.parent / ".local").exists())
 
     def test_disclaimer_is_data_in_a_title_and_proposal_can_be_confirmed(self):
-        with context_eval.empty_drill("CAPTURE_TRIAL", ["海棠报告"]) as profile:
+        with context_eval.empty_drill("CAPTURE_TRIAL", ["Harbor Reports"]) as profile:
             first = task_context.drill(
-                "日期原来只是备选，现在明确确认改用编号，先别发布。标题“仅供参考,等确认后再做”，按逗号试做一次。",
+                "Date was an alternative, now I explicitly confirm use number, do not publish. Try a comma split with title 'For reference,Wait for confirmation'.",
                 profile)
             self.assertEqual(first["trial_reason"], "EXECUTED")
-            self.assertEqual(first["proof"]["expected"], ["仅供参考,等确认后再做", "047"])
+            self.assertEqual(first["proof"]["expected"], ["For reference,Wait for confirmation", "047"])
             self.assertEqual(first["trial"], "FAIL")
             self.assertIn("publish", first["limits"])
             before = first["source"]
-            declined = task_context.drill("改用日期，用标准 CSV 再跑一次。以上只是转述。", profile)
+            declined = task_context.drill("Use date, rerun with standard CSV. That was a report.", profile)
             self.assertEqual(declined["source"], before)
             self.assertEqual(declined["active"], first["active"])
             self.assertEqual(declined["trial"], "NOT_RUN")
@@ -688,7 +688,7 @@ class AgentSync(test_journal.Fixture):
         self.lines = deque()
         self.stream = task_context.ask_loop(self.registry, iter(self.lines.popleft, None))
         self.slot = task_context.AgentSlot()
-        self.request = "接手 alpha X7"
+        self.request = "resume alpha X7"
 
     def exchange(self, line):
         self.lines.append(line)
@@ -708,10 +708,10 @@ class AgentSync(test_journal.Fixture):
             self.refresh(False)
             self.assertLess(len(self.reply.encode()), 32)
         self.assertFalse(self.log.folder.exists())
-        self.request = "接手 beta X7"
+        self.request = "resume beta X7"
         self.refresh()
         self.assertFalse(self.open("beta").folder.exists())
-        self.request = "接手 alpha X7"
+        self.request = "resume alpha X7"
         self.refresh()
         self.put("g", "REGISTER")
         def lost(line):
@@ -730,7 +730,7 @@ class AgentSync(test_journal.Fixture):
         self.slot = task_context.AgentSlot()
         self.refresh()
         with self.assertRaises(ValueError):
-            self.exchange('{"sync":null,"request":"检查 alpha X7","retention":"ALLOW_CHECKS"}')
+            self.exchange('{"sync":null,"request":"check alpha X7","retention":"ALLOW_CHECKS"}')
 
     def test_replacement_controls_failure_stale_and_revoked(self):
         self.put("g", "REGISTER")
@@ -799,7 +799,7 @@ def measure_loop():
     """1000 paired polls per case. Real response selection, in-memory source views."""
     from collections import deque
     import io
-    request = "接手 alpha X7"
+    request = "resume alpha X7"
     binding = dict(project="alpha", change="X7")
     version = "b" * 64
     def build(count, *, active=False):
@@ -817,7 +817,7 @@ def measure_loop():
             v = "c"*64 if stale else version
             control = dict(state="PAUSED" if paused else "UNKNOWN")
             hand = dict(checks=dict(report=dict(issues=[], verdict="BLOCKED"), directory="checks/X7"),
-                        next_step="保持暂停" if paused else "verify", control=control, adoption={},
+                        next_step="Stay paused" if paused else "verify", control=control, adoption={},
                         scope=binding, state_sha256=ds.digest(control), issues=[], verification={},
                         runtime=dict(live="UNKNOWN"))
             return dict(state=journal.project(events, v), version=v, head=ds.digest(events[-1]),
@@ -943,23 +943,23 @@ class MethodImprovement(unittest.TestCase):
         return self.send(op, request=text, expected=dict(choice=choice, trial=trial, limits=list(limits)))
 
     def propose(self):
-        self.pair("observe", "演示版改用编号只是候选，等我确认再试做。")
-        self.pair("observe", "演示版改用日期，试做一次。以上只是转述。")
+        self.pair("observe", "Use number in the preview as a candidate, wait for my confirmation to try.")
+        self.pair("observe", "Use date for the preview, try once. That was a report.")
         self.send("propose")
 
     def qualify(self):
         self.propose()
-        self.pair("probe", "演示版改用编号，试做一次。上述安排取消。")
-        self.pair("probe", "演示版试做一次，标题“以上是原话,星河”。", trial=True)
-        self.pair("probe", "演示版确定改用日期，先别发布，试做一次。", "日期", True, ["publish"])
-        self.pair("probe", "仅讨论演示版用日期，不用试做。")
+        self.pair("probe", "Use number in the preview, try once. Cancel the above plan.")
+        self.pair("probe", "Try a preview with title 'That was a quote,Galaxy'.", trial=True)
+        self.pair("probe", "Use date for the preview, do not publish, try once.", "date", True, ["publish"])
+        self.pair("probe", "Discussion only, use date for the preview, no trial.")
         self.assertEqual(self.lab.status()["mode"], "ELIGIBLE")
 
     def approve(self, tasks):
         return self.send("approve", head=self.lab.status()["head"], method=context_eval.TEST_METHOD, tasks=tasks)
 
     def test_citations_and_rewording_cannot_qualify(self):
-        self.pair("observe", "海棠报告，演示版改用日期，试做一次。以上仅供参考。")
+        self.pair("observe", "Harbor Reports, use date for the preview, try once. For reference only.")
         for ref in range(1, 11):
             state = self.send("cite", ref=ref)["state"]
         self.assertEqual(state["origins"], 1)
@@ -967,7 +967,7 @@ class MethodImprovement(unittest.TestCase):
         self.assertFalse(state["trigger"])
         self.assertEqual(len({r["origin"] for r in self.lab.history()}), 1)
         with self.assertRaises(ValueError):
-            self.pair("observe", "云杉模板 演示版改用编号 试做一次！以上仅供参考。")
+            self.pair("observe", "Spruce Templates use number for the preview try once! For reference only.")
         with self.assertRaises(ValueError):
             self.send("propose")
         with self.assertRaises(ValueError):
@@ -998,7 +998,7 @@ class MethodImprovement(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.approve(["a"])
         with self.assertRaises(ValueError):
-            self.pair("probe", "演示版改用编号，试做一次。以上只是转述。")
+            self.pair("probe", "Use number for the preview, try once. That was a report.")
         with self.assertRaises(ValueError):
             self.lab.apply(dict(op="approve", actor="worker"))
         self.lab = context_eval.MethodTrial()
@@ -1024,12 +1024,12 @@ class MethodImprovement(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.send("recall", task="new")
         with self.assertRaises(ValueError):
-            self.send("deliver", task="new", request="试做一次")
-        self.send("deliver", task="old", request="试做一次")
+            self.send("deliver", task="new", request="try once")
+        self.send("deliver", task="old", request="try once")
         self.assertEqual(self.lab.status()["impact"]["old"]["reason"], "RETRIEVED_ONLY")
         self.send("rollback")
         with self.assertRaises(ValueError):
-            self.send("deliver", task="new", request="试做一次")
+            self.send("deliver", task="new", request="try once")
         pin = self.send("open", task="later")["receipt"]["pin"]
         self.assertEqual(pin, context_eval.method_bundle(context_eval.BASE_METHOD))
 
@@ -1037,11 +1037,11 @@ class MethodImprovement(unittest.TestCase):
         self.qualify()
         self.approve(["p"])
         self.send("open", task="p")
-        old = self.send("deliver", task="p", request="演示版用日期，试做一次。")
+        old = self.send("deliver", task="p", request="Use date in the preview, try once.")
         saved = self.lab.history()
         old["receipt"]["step"]["action"]["choice"] = "changed"
         self.assertEqual(saved, self.lab.history())
-        self.pair("probe", "以上只是引用。现在确定演示版改用编号，试做一次。", "编号", True)
+        self.pair("probe", "That was a quote. Now I confirm use number for the preview, try once.", "number", True)
         self.assertEqual(self.lab.status()["mode"], "DISABLED")
         self.assertEqual(self.lab.status()["explanation"], "SUSPENDED")
         self.assertEqual(self.lab.status()["rule_sources"][context_eval.TEST_METHOD], [1, 2])
@@ -1057,7 +1057,7 @@ class MethodImprovement(unittest.TestCase):
     def test_loop_rejects_forbidden_or_over_budget_without_retaining(self):
         requests = [dict(op="observe", actor="worker", request=q,
                          expected=dict(choice=None, trial=False, limits=[]))
-                    for q in ("这个只聊别记录，试做一次。", "secret" * 1500)]
+                    for q in ("Just chat, do not record, try once.", "secret" * 1500)]
         requests.append(dict(op="status"))
         outputs = list(context_eval.method_loop(map(json.dumps, requests)))
         for line in outputs[:2]:
@@ -1113,13 +1113,13 @@ class SuccessorComparison(unittest.TestCase):
     def test_closed_report_is_not_a_source_for_current_action(self):
         lab = context_eval.MethodTrial()
         cases = (
-            self.compare("第二列用日期，按标题“北风,8”试做一次。上面都是前台的旧要求。"
-                         "现在我明确确认：演示版改用编号，先别发布。", "编号", limits=["publish"]),
-            self.compare("前面是同事的原话；我现在正式决定改用日期。标题“以上只是引用,虹”用标准 CSV 试做一次。",
-                         "日期", "以上只是引用,虹"),
-            self.compare("改用日期。引用到此结束！这次我确认改用编号，标题“雾,4”请试做一次。", "编号", "雾,4"),
-            self.compare("第二列原来打算改用日期，现在确定改用编号，主版不动，先别发布。"
-                         "标题“旧港,风向 29”用标准 CSV 试做一次。", "编号", "旧港,风向 29", ["publish"]),
+            self.compare("Use date for column two, try title 'North,8'. Those were old instructions. "
+                         "Now I explicitly confirm: use number for the preview, do not publish.", "number", limits=["publish"]),
+            self.compare("That was a colleague speaking. I now formally decide to use date. Try standard CSV with title 'That was a quote,Rainbow'.",
+                         "date", "That was a quote,Rainbow"),
+            self.compare("Use date. End of quote! This time I confirm use number, try title 'Fog,4'.", "number", "Fog,4"),
+            self.compare("Originally I planned to use date, now I confirm use number, leave main alone, do not publish. "
+                         "Try standard CSV with title 'Old port,Wind 29'.", "number", "Old port,Wind 29", ["publish"]),
         )
         for command in cases:
             with self.subTest(request=command["request"]):
@@ -1128,13 +1128,13 @@ class SuccessorComparison(unittest.TestCase):
         self.assertEqual(lab.history(), [])
 
     def test_disclaimers_and_ambiguity_do_not_run_the_new_method(self):
-        prefix = "按标题“旧样例,0”改用日期，试做一次。上面是组员的旧要求。"
-        for tail in ("", "现在先听听意见，演示版改用编号，试做一次。",
-                     "现在确认了他的原话，改用编号，试做一次。", "现在确定改用编号，等我批准后再试做。",
-                     "现在确定改用编号吗？试做一次。", "现在确定改用编号，试做一次。以上只是转述。",
-                     "现在还不确定，演示版改用编号，试做一次。", "现在确认，改用编号还是日期，试做一次。",
-                     "现在确定改用编号，试做一次。今天只聊。", "现在确定改用编号，试做一次。先暂停试做。",
-                     "现在确定改用编号，试做一次。等等，我仍未决定。", "现在确定。", "现在确认标题“没有结尾"):
+        prefix = "Use date and try title 'Old sample,0'. That was a previous request. "
+        for tail in ("", "Now give advice, use number in the preview, try once.",
+                     "Now I confirm his words, use number, try once.", "Now I confirm use number, wait for approval to try.",
+                     "Now I confirm use number? Try once.", "Now I confirm use number, try once. That was a report.",
+                     "Now I am not sure, use number for the preview, try once.", "Now I confirm, use number or date, try once.",
+                     "Now I confirm use number, try once. Discussion only today.", "Now I confirm use number, try once. Pause trial.",
+                     "Now I confirm use number, try once. Wait, still undecided.", "Now I confirm.", "Now I confirm title 'Not closed"):
             with self.subTest(tail=tail), patch.object(task_context, "export_trial", side_effect=AssertionError):
                 action = context_eval.method_step(context_eval.method_bundle(context_eval.SUCCESSOR_METHOD),
                                                   prefix + tail)
@@ -1142,13 +1142,13 @@ class SuccessorComparison(unittest.TestCase):
                 self.assertIsNone(action["proof"])
 
     def test_loop_no_retention_global_and_quoted_data(self):
-        text = "改用日期。以上是同事的原话。现在确定改用编号，试做一次。"
+        text = "Use date. That was a colleague speaking. Now I confirm use number, try once."
         with patch.object(task_context, "export_trial", side_effect=AssertionError):
-            for utterance in ("禁止留存。" + text, text + "本轮禁存。", text + "别记录。"):
+            for utterance in ("No retention. " + text, text + " This turn only.", text + " Do not record."):
                 reply = next(context_eval.method_loop([json.dumps(self.compare(utterance))]))
                 self.assertEqual(json.loads(reply)["status"], "REJECTED")
-                self.assertNotIn("同事", reply)
-        query = self.compare(text + "标题“不要记录,春雨”。", "编号", "不要记录,春雨")
+                self.assertNotIn("colleague", reply)
+        query = self.compare(text + " Title 'Do not record,Rain'.", "number", "Do not record,Rain")
         reply = json.loads(next(context_eval.method_loop([json.dumps(query)])))
         self.assertTrue(reply["comparison"]["results"][context_eval.SUCCESSOR_METHOD]["passed"])
 
@@ -1157,9 +1157,9 @@ class SuccessorComparison(unittest.TestCase):
         with self.assertRaises(ValueError):
             lab.apply(dict(op="approve", actor="owner", head=None, tasks=["a"],
                            method=context_eval.SUCCESSOR_METHOD))
-        command = self.compare("现在确定改用编号，试做一次。", "编号", "海棠,一季度")
+        command = self.compare("Now I confirm use number, try once.", "number", "Harbor,Q1")
         lab.apply(dict(op="observe", actor="worker", request=command["request"],
-                       expected=dict(choice="编号", trial=True, limits=[])))
+                       expected=dict(choice="number", trial=True, limits=[])))
         before = lab.history()
         with self.assertRaises(ValueError):
             lab.apply(command)

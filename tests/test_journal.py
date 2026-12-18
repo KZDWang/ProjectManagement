@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
 import devstatus as ds
 import journal
 import portfolio_demo
@@ -309,7 +309,7 @@ class Lifecycle(Fixture):
         row = self.view["state"]["history"][-1]
         self.assertFalse(row["active"])
         self.assertEqual(row["hypothesis_status"], "UNVERIFIED")
-        ask = task_context.ask(self.registry, dict(request="alpha X7 接手"))
+        ask = task_context.ask(self.registry, dict(request="alpha X7 resume"))
         self.assertEqual([i["id"] for i in ask["events"]], ["g"])
         self.put("v", "REVOKE", ref="t")
         for view in (self.open().show(), self.log.show(known_at=row["at"])):
@@ -412,7 +412,7 @@ class Lifecycle(Fixture):
                 self.assertEqual(state["limits"], {"spec:publish": "l"})
             self.assertNotIn("old-private", cache.read_text())
         for arm in ("TASK", "MEMORY"):
-            answer = task_context.ask(self.registry, dict(request="alpha X7 接手"), arm)
+            answer = task_context.ask(self.registry, dict(request="alpha X7 resume"), arm)
             self.assertNotIn("old-private", json.dumps(answer))
             self.assertIn("new direction", json.dumps(answer))
             self.assertIn("retain restriction", json.dumps(answer))
@@ -467,7 +467,7 @@ class Adoption(Fixture):
         self.adopt(id="p", track="demo", body="number", reason="preview", quote="show number")
         self.adopt(id="q", track="demo", version="v2", body="code", supersedes="p",
                    quote="change preview", reason="shorter")
-        answer = task_context.ask(self.registry, dict(request="alpha X7 接手「demo/date」"))
+        answer = task_context.ask(self.registry, dict(request="alpha X7 resume [demo/date]"))
         self.assertEqual(answer["adoption"]["heads"], ["q"])
         docs = documents.query(self.registry, "alpha", "X7")["purposes"]
         self.assertEqual(docs["date"]["current"], "v1")

@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
 import devstatus as ds
 import documents as docs
 import documents_demo as demo
@@ -55,15 +55,15 @@ class DocumentTests(unittest.TestCase):
         self.assertEqual(spec["current"], "v2")
         self.assertEqual(row["purposes"]["acceptance"]["current"], "check-1")
         self.assertEqual(spec["decisions"][1]["supersedes"], "D1")
-        self.assertIn("日期", spec["decisions"][1]["reason"])
+        self.assertIn("date", spec["decisions"][1]["reason"])
         self.assertEqual([x["status"] for x in spec["revisions"]],
                          ["SUPERSEDED", "CURRENT", "REJECTED", "DRAFT"])
         old = self.query("spec", "v1")["purposes"]["spec"]
         self.assertEqual(old["current"], "v2")
-        self.assertIn("标题", old["selected"]["text"])
+        self.assertIn("title", old["selected"]["text"])
         other = docs.query(self.registry, "templates", "T-01", "spec")
         self.assertEqual(other["purposes"]["spec"]["current"], "v1")
-        self.assertNotIn("标题", json.dumps(other, ensure_ascii=False))
+        self.assertNotIn("title", json.dumps(other, ensure_ascii=False))
         self.assertEqual(docs.query(self.registry, "lab", "NEW-7")["status"], "MISSING")
 
     def test_file_order_is_not_authority(self):
@@ -114,7 +114,7 @@ class DocumentTests(unittest.TestCase):
         display = docs.summary(row)
         self.assertNotIn("\nfake", display)
         self.assertNotIn("\u2028", display)
-        self.assertIn("仅查询", display)
+        self.assertIn("Selected purpose only", display)
         self.assertTrue(self.query()["trials_checked"])
         self.event(1, at="2026-01-02T03:01:00.1234567810Z")
         with self.assertRaisesRegex(ValueError, "noncausal"):
@@ -293,8 +293,8 @@ class DocumentTests(unittest.TestCase):
             self.assertEqual(row["purposes"]["spec"]["current"], "v2")
             text = subprocess.check_output([cli, "reports", "T-01", "spec", "v1", "--text"],
                                            cwd=folder, text=True, timeout=10)
-            for expected in ("现行版本 v2", "查阅 v1", "替代 D1", "标题为唯一列",
-                             "否决", "准予起草", "备注不在交付范围内"):
+            for expected in ("Current version v2", "Viewing v1", "Supersedes D1", "title as the only column",
+                             "Rejected", "Draft allowed", "Internal notes are out of scope"):
                 self.assertIn(expected, text)
         self.assertEqual(before, snapshot())
 
@@ -336,7 +336,7 @@ class DocumentTests(unittest.TestCase):
             spec = result["purposes"]["spec"]
             self.assertIsNone(spec["current"])
             self.assertEqual(spec["issues"][0]["reason"], "MATERIAL_UNAVAILABLE")
-            self.assertIn("标题", self.query("spec", "v1")["purposes"]["spec"]["selected"]["text"])
+            self.assertIn("title", self.query("spec", "v1")["purposes"]["spec"]["selected"]["text"])
 
 
     def test_unretained_trial_cannot_be_read_as_a_document(self):
@@ -377,13 +377,13 @@ class DocumentTests(unittest.TestCase):
 
 
     def test_control_characters_are_inert_in_text_output(self):
-        self.event(1, quote="测试\x1b[2J\u202e伪造")
+        self.event(1, quote="test\x1b[2J\u202eforged")
         result = self.query()
         self.assertIn("\x1b", result["purposes"]["spec"]["decisions"][1]["quote"])
         display = docs.summary(result)
         self.assertNotIn("\x1b", display)
         self.assertNotIn("\u202e", display)
-        self.assertIn("测试", display)
+        self.assertIn("test", display)
 
     def test_non_utf8_document_affects_only_that_version(self):
         source = self.catalog["revisions"][1]["source"]
@@ -403,21 +403,21 @@ class DocumentTests(unittest.TestCase):
             raw = value.encode()
             (directory / name).write_bytes(raw)
             return {"path": name, "sha256": hashlib.sha256(raw).hexdigest()}
-        revision = {"version": "初版", "document": "手册", "stage": "CANDIDATE",
+        revision = {"version": "first", "document": "guide", "stage": "CANDIDATE",
                     "purpose": "spec", "parent": None, "materials": [],
-                    "source": put("入门 指南.md", "安装手册")}
-        event = dict(scope=scope, id="D1", purpose="spec", kind="ADOPT", version="初版",
-                     revision_sha256=ds.digest(revision), supersedes=None, by="编辑",
-                     at="2026-01-01T10:00:00+08:00", quote="采用手册", reason="便于离线查阅")
-        ref = dict(id="D1", purpose="spec", source=put("决定.json", demo.encode(event)))
+                    "source": put("Getting Started Ω.md", "installation guide")}
+        event = dict(scope=scope, id="D1", purpose="spec", kind="ADOPT", version="first",
+                     revision_sha256=ds.digest(revision), supersedes=None, by="editor",
+                     at="2026-01-01T10:00:00+08:00", quote="adopt the guide", reason="available offline")
+        ref = dict(id="D1", purpose="spec", source=put("decision.json", demo.encode(event)))
         put("catalog.json", demo.encode(dict(schema="catalog/1", scope=scope,
             revisions=[revision], decisions=[ref], trials=[])))
-        for project, task, expected in [("manuals", "DOC-9", "初版"), ("reports", "T-01", "v2"),
-                                        ("templates", "T-01", "v1"), ("manuals", "DOC-9", "初版")]:
+        for project, task, expected in [("manuals", "DOC-9", "first"), ("reports", "T-01", "v2"),
+                                        ("templates", "T-01", "v1"), ("manuals", "DOC-9", "first")]:
             result = docs.query(self.registry, project, task)
             self.assertEqual(result["purposes"]["spec"]["current"], expected)
             self.assertEqual(result["status"], "OK")
-        (directory / "决定.json").unlink()
+        (directory / "decision.json").unlink()
         self.assertEqual(docs.query(self.registry, "manuals", "DOC-9")["status"], "INCOMPLETE")
         self.assertEqual(self.query()["status"], "OK")
         self.assertEqual(docs.query(self.registry, "lab", "NEW-7")["status"], "MISSING")

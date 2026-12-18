@@ -75,15 +75,15 @@ def collect(selected):
             issues.append(dict(code="OBSERVATION_UNCONFIRMED", applicability=obs["applicability"]))
     decision = status["decision"]
     if decision["state"] == "PAUSED":
-        next_step = "保持暂停，先核对暂停决定和恢复授权。"
+        next_step = "Stay paused. Check the pause decision and authorization to resume."
     elif verification["verdict"] == "FAIL":
-        next_step = "核对历史 FAIL 的原因与适用范围，再核实应测清单和同版结果。"
+        next_step = "Review the previous failure and its scope. Check the test plan and results for this version."
     elif any(i["code"] == "MISSING_PLAN" for i in issues):
-        next_step = "核对任务的应测清单与文档原件。"
+        next_step = "Check the test plan and source documents."
     elif issues:
-        next_step = "逐项核对缺口，在同一版本重新验证。"
+        next_step = "Review each gap and rerun the checks on the same version."
     else:
-        next_step = "查阅已采纳原件。实际运行与发布权限仍需单独核实。"
+        next_step = "Read the adopted sources. Verify live state and release permission separately."
     return dict(schema=SCHEMA, scope=scope, access="READ_ONLY", workspace=workspace,
                 records=status["source"], verification=verification, control=decision,
                 documents=dict(directory=str(reader.folder.relative_to(root)),
@@ -117,55 +117,55 @@ def query(registry, project, change):
 def summary(report):
     scope, check = report["scope"], report["checks"]["report"]
     control, v = report["control"], report["verification"]
-    lines = [f"{scope['project']} · {scope['change']}　严格检查 {check['verdict']}　"
-             f"任务决定 {control['state']}", report["next_step"],
-             f"上次验证　{v['verdict']} / {v['applicability']}　{v.get('suite', '未知')}　"
-             f"{v.get('tested_at', '时间未知')}　{report['records']['path']}",
-             f"证据状态 {v.get('evidence_status', '未知')}　只读交接不授予执行或发布权限。",
-             "讨论与决定"]
+    lines = [f"{scope['project']} · {scope['change']}  Strict check {check['verdict']}  "
+             f"Decision {control['state']}", report["next_step"],
+             f"Previous verification  {v['verdict']} / {v['applicability']}  {v.get('suite', 'unknown')}  "
+             f"{v.get('tested_at', 'unknown time')}  {report['records']['path']}",
+             f"Evidence status {v.get('evidence_status', 'unknown')}  Handoff grants no permission to execute or release.",
+             "Discussion and decisions"]
     if "id" in control:
-        lines.append(f"  {control['id']}　{control['state']}　{control['decided_at']}")
+        lines.append(f"  {control['id']}  {control['state']}  {control['decided_at']}")
     for event in report["discussions"]:
-        previous = f" 替代 {event['supersedes']}" if event["supersedes"] else ""
+        previous = f" Supersedes {event['supersedes']}" if event["supersedes"] else ""
         lines.append(f"  [{event['purpose']}] {event['id']} {event['kind']} {event['version']}"
-                     f"{previous}　{event['at']}　"
-                     f"{event['by']}「{event['quote']}」{event['reason']}　{event['source']['path']}")
+                     f"{previous}  {event['at']}  "
+                     f"{event['by']} [{event['quote']}] {event['reason']}  {event['source']['path']}")
     if not report["discussions"]:
-        lines.append("  未确认文档决定")
-    lines.append("试用成果")
+        lines.append("  No confirmed document decision")
+    lines.append("Trials")
     for trial in report["trials"]:
-        lines.append(f"  {trial['id']} {trial['version']}　{trial['stage']} {trial['state']}　"
-                     f"{trial.get('retained_at', '留存时间未知')}　{trial['entry']['path']}")
-        lines.append(f"    记录已测　{'、'.join(trial['tested']) or '无'}　"
-                     f"未测　{'、'.join(trial['untested']) or '未说明'}")
+        lines.append(f"  {trial['id']} {trial['version']}  {trial['stage']} {trial['state']}  "
+                     f"{trial.get('retained_at', 'unknown retention time')}  {trial['entry']['path']}")
+        lines.append(f"    Tested  {', '.join(trial['tested']) or 'none'}  "
+                     f"Untested  {', '.join(trial['untested']) or 'unspecified'}")
     if not report["trials"]:
-        lines.append("  未登记")
-    lines.append("正式采纳的文档　" + report["documents"]["directory"])
+        lines.append("  Unregistered")
+    lines.append("Adopted documents  " + report["documents"]["directory"])
     for purpose, doc in report["adoption"].items():
-        path = doc["original"]["path"] if doc["original"] else "原件未确认"
-        lines.append(f"  {purpose}　{doc['version'] or '未知'}　{doc['status']}　{path}")
+        path = doc["original"]["path"] if doc["original"] else "unverified source"
+        lines.append(f"  {purpose}  {doc['version'] or 'unknown'}  {doc['status']}  {path}")
         if doc["heads"]:
-            lines.append("    采纳决定 " + "、".join(doc["heads"]))
+            lines.append("    Adoption " + ", ".join(doc["heads"]))
     if not report["adoption"]:
-        lines.append("  未确认")
+        lines.append("  unconfirmed")
     for repo in report["workspace"]["repositories"]:
-        lines.append(f"仓库 {repo['id']}　{repo['root']}　HEAD {repo['head_sha'] or '未提交'}")
+        lines.append(f"Repositories {repo['id']}  {repo['root']}  HEAD {repo['head_sha'] or 'uncommitted'}")
     for change in check.get("changes", []):
-        lines.append(f"变更 {change['repo']}/{change['path']}　{'、'.join(change['layers'])}")
+        lines.append(f"Change {change['repo']}/{change['path']}  {', '.join(change['layers'])}")
     if "evidence" in check:
         proof = check["evidence"]
-        lines.append(f"严格检查依据　{proof['suite']}　{proof.get('tested_at', '时间未知')}　"
-                     f"{report['checks']['directory']}　回执通过 {impact.pass_count(proof)}")
+        lines.append(f"Check evidence  {proof['suite']}  {proof.get('tested_at', 'unknown time')}  "
+                     f"{report['checks']['directory']}  Passing checks {impact.pass_count(proof)}")
     runtime = report["runtime"]
-    lines.append(f"运行观测　{runtime['target']}　当前 {runtime['live']}　发布授权 {report['release']}")
+    lines.append(f"Runtime observations  {runtime['target']}  Current {runtime['live']}  Release permission {report['release']}")
     past = runtime["last_observation"]
     if past:
-        lines.append(f"  历史 {past['build_sha256']}　{past['observed_at']}　"
-                     f"{past['applicability']}　{past['evidence']}")
+        lines.append(f"  Prior {past['build_sha256']}  {past['observed_at']}  "
+                     f"{past['applicability']}  {past['evidence']}")
     for gap in report["issues"]:
         message = " ".join(f"{key}={value}" for key, value in gap.items() if key != "code")
-        lines.append(f"缺口　{gap['code']} {message}".rstrip())
-    lines.append(f"交接摘要 {report['state_sha256']}　真实客户端 {report['clients']['real_clients']}")
+        lines.append(f"Gap  {gap['code']} {message}".rstrip())
+    lines.append(f"Handoff digest {report['state_sha256']}  Real clients {report['clients']['real_clients']}")
     return "\n".join(map(ds.display, lines))
 
 

@@ -2,7 +2,7 @@
   "schema": "portfolio/1",
   "projects": {
     "reports": {
-      "root": ".local/portfolio-demo-v2/reports",
+      "root": ".local/portfolio-demo-v3/reports",
       "deny": ["private"],
       "repositories": {"spec": {"root": "spec"}, "app": {"root": "app"}},
       "changes": {
@@ -15,9 +15,9 @@
       }
     },
     "manuals": {
-      "root": ".local/portfolio-demo-v2/manuals",
+      "root": ".local/portfolio-demo-v3/manuals",
       "deny": ["private"],
-      "repositories": {"source": {"root": "文档 1"}},
+      "repositories": {"source": {"root": "Guides 1"}},
       "changes": {
         "DOC-9": {
           "requires": ["source"],
@@ -28,7 +28,7 @@
       }
     },
     "lab": {
-      "root": ".local/portfolio-demo-v2/lab",
+      "root": ".local/portfolio-demo-v3/lab",
       "deny": ["private"],
       "repositories": {"trial": {"root": "drafts"}},
       "changes": {
@@ -40,7 +40,7 @@
       }
     },
     "templates": {
-      "root": ".local/portfolio-demo-v2/templates",
+      "root": ".local/portfolio-demo-v3/templates",
       "deny": ["private"],
       "repositories": {"app": {"root": "app"}},
       "changes": {

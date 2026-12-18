@@ -163,9 +163,9 @@ def check():
 # A deliberately separate fixture. The recipe describes source bytes, not answers
 # collected from the live checkout. One immutable byte string feeds both readers.
 PINS = {
-    "portfolio.json": "a9525beff132ccf2fecc9ec63197182631272e8bb4ef6abade02c0ceb9a7aae7",
-    "portfolio_questions.json": "9c61cc70ec48747462f6d0744f0337006d0261b48c5afc7d80bd2c48f109b268",
-    "portfolio_expectations.json": "ec1479842409cbb53c927f56a6ff29ab84ef8b60f78527f54dd630ac5fa376a9",
+    "portfolio.json": "ed916d0152b256d2fe30f63ab05c282587fc536eb76b89e3e68267201ed7b183",
+    "portfolio_questions.json": "269e909a5b865d1e884a8d7321a9e4338b08cf6f2676a1d43a1a35d8e3f007f9",
+    "portfolio_expectations.json": "d523a6b407c39c1d632923d0f3f4b1bd5ab5a59fc4bc7176e849f81b191eee39",
     "portfolio_reader.js": "19f089cb0840976798b86c047f02cb0cce8f4bb9f6cf0364ed514ffce2cf6640",
 }
 
@@ -194,7 +194,7 @@ def frozen_inputs():
     # Precomputed for the tested inventories, independently of the observations below.
     tested = {
         "reports": "12976f43d0c4b753394fe7259ee318d9e3a0411a5f915a45e8b9cc71d53244dc",
-        "manuals": "021a38f7552cdce3b29321bba39882e97522070993448b7f5bf9d7dbaf569413",
+        "manuals": "066150ebb7fd875a2fff64eff62a29f510ef225639f9bf25d09471958a761431",
         "templates": "050252bd40dc948f6be5deb52c8ea2cb211081de54c027b6188e1c720bf172dc",
     }
     time = "2026-01-01T00:00:00Z"
@@ -283,7 +283,7 @@ def check_frozen():
                            live_workspace="NOT_CLAIMED", filesystem_acquisition="NOT_RUN"))
 
 
-FROZEN_SHA256 = "4f282445c9c5115b0b34f39ddc9d84ded4230b26359906602102f088d617fb2d"
+FROZEN_SHA256 = "7268518c337f9a4dbde3f71f41478276c7bb85ac0961bf7aa4da752e035b6f33"
 
 
 if __name__ == "__main__":

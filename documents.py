@@ -513,43 +513,43 @@ def query(registry, project, change, purpose=None, version=None):
 
 
 def summary(result):
-    lines = [f"{result['project']} · {result['change']}　{result['status']}",
-             f"原件目录　{result['directory']}"]
+    lines = [f"{result['project']} · {result['change']}  {result['status']}",
+             f"Source directory  {result['directory']}"]
     if result.get("partial"):
-        lines.append("仅查询指定用途，未核对其他用途与试用记录。")
+        lines.append("Selected purpose only. Other purposes and trial records were not checked.")
     if result["status"] == "MISSING":
-        lines.append("未找到 catalog.json，无法确认现行依据。")
+        lines.append("Cannot verify the current version without catalog.json.")
     for path in result.get("unregistered", []):
-        lines.append(f"未登记原件　{path}")
+        lines.append(f"Unregistered source  {path}")
     for purpose, row in result["purposes"].items():
-        current = row["current"] or "未确认"
+        current = row["current"] or "unconfirmed"
         lines.append("")
-        lines.append(f"{purpose}　现行版本 {current}　{row['status']}")
+        lines.append(f"{purpose}  Current version {current}  {row['status']}")
         if row["current"] and row["issues"]:
-            lines.append("现行版可用，其他版本仍有缺口。")
+            lines.append("The current version is available. Other versions have gaps.")
         if row["status"] == "CONFLICT":
-            lines.append("并行采纳决定　" + "、".join(row["heads"]))
+            lines.append("Conflicting adoptions  " + ", ".join(row["heads"]))
         for event in row["decisions"]:
             previous = event["supersedes"]
-            action = {"PENDING": "尚未生效", "UNCONFIRMED": "待核原件", "DISCUSS": "讨论", "DRAFT": "准予起草", "REJECT": "否决",
-                      "ADOPT": f"替代 {previous}" if previous else "首次采纳"}[event["kind"]]
+            action = {"PENDING": "Pending", "UNCONFIRMED": "Unverified source", "DISCUSS": "Discussed", "DRAFT": "Draft allowed", "REJECT": "Rejected",
+                      "ADOPT": f"Supersedes {previous}" if previous else "Adopted"}[event["kind"]]
             lines.append(f"{event['id']} {action} · {event['by']} · {event['at']}")
-            lines.append(f"  {event['version']}「{event['quote']}」{event['reason']} "
-                         f"（{event['source']['path']}）")
+            lines.append(f"  {event['version']} [{event['quote']}] {event['reason']} "
+                         f"({event['source']['path']})")
         for version in row["revisions"]:
-            lines.append(f"  {version['version']}　{version['status']}　"
-                         f"{version['integrity']}　{version['source']['path']}")
+            lines.append(f"  {version['version']}  {version['status']}  "
+                         f"{version['integrity']}  {version['source']['path']}")
         for issue in row["issues"]:
-            fields_missing = "、".join(issue.get("fields", []))
-            lines.append(f"缺口　{issue.get('version') or issue.get('id')}　{issue['reason']} {fields_missing}".rstrip())
+            fields_missing = ", ".join(issue.get("fields", []))
+            lines.append(f"Gap  {issue.get('version') or issue.get('id')}  {issue['reason']} {fields_missing}".rstrip())
         if "selected" in row:
             selected = row["selected"]
-            lines.append(f"查阅 {selected['version']}（{selected['status']}）")
-            body = selected["text"] or "未能核实该版正文。"
+            lines.append(f"Viewing {selected['version']} ({selected['status']})")
+            body = selected["text"] or "Cannot verify this version."
             lines.extend("  │ " + line for line in body.rstrip().split("\n"))
     for item in result["trials"]:
-        lines.append(f"{item['stage']} {item['id']}　{item['version']}　{item['state']}　"
+        lines.append(f"{item['stage']} {item['id']}  {item['version']}  {item['state']}  "
                      f"{item['entry']['path']}")
     if result["trials"]:
-        lines.append("试用记录不能证明已批准或已部署。")
+        lines.append("Trial records do not establish approval or deployment.")
     return "\n".join(map(ds.display, lines))

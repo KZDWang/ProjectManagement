@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
 import devstatus as ds
 import handoff
 import impact_demo
@@ -38,7 +38,7 @@ class Consistency(unittest.TestCase):
                          "portfolio_reader.js", "portfolio_questions.json",
                          "portfolio_expectations.json", "portfolio_check.py"):
                 shutil.copy2(ds.BASE / name, base / name)
-            demo = base / ".local/portfolio-demo-v2"
+            demo = base / ".local/portfolio-demo-v3"
             portfolio_demo.create(demo, base / "portfolio.json")
             orig = batch.run_case
             def mutate(row, node):
@@ -179,7 +179,7 @@ class Consistency(unittest.TestCase):
                          "portfolio_reader.js", "portfolio_questions.json",
                          "portfolio_expectations.json", "portfolio_check.py"):
                 shutil.copy2(ds.BASE / name, base / name)
-            demo = base / ".local/portfolio-demo-v2"
+            demo = base / ".local/portfolio-demo-v3"
             portfolio_demo.create(demo, base / "portfolio.json")
             files = [demo / "reports/app/export.py", demo / "templates/app/guide.md"]
             good = [p.read_bytes() for p in files]
@@ -281,8 +281,8 @@ class Consistency(unittest.TestCase):
         original = path.read_bytes()
         for text, status in ((" ", "EMPTY"), ("\u200d", "EMPTY"), ("\u0301", "EMPTY"),
                              ("\u2800", "EMPTY"), ("\u3164", "EMPTY"), ("\u202e", "EMPTY"),
-                             ("一\u202etxt", "MANUAL_REVIEW"),
-                             ("Cafe\u0301 中文 क्\u200dष", "MATCH"), (original.decode(), "MATCH")):
+                             ("1\u202etxt", "MANUAL_REVIEW"),
+                             ("Cafe\u0301 UTF-8 क्\u200dष", "MATCH"), (original.decode(), "MATCH")):
             path.write_bytes(text.encode())
             revision["source"]["sha256"] = recovery.sha(path.read_bytes())
             f.event(1, revision_sha256=ds.digest(revision))

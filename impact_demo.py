@@ -1,4 +1,4 @@
-"""Create the separate offline C examples. Never overwrite or refresh an existing check."""
+"""Create the offline change checks. Never overwrite or refresh an existing check."""
 import datetime as dt
 import hashlib
 import json

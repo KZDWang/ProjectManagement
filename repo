@@ -25,16 +25,22 @@ BASELINE = DOT / "devstatus-files.json"
 LICENSE_ROOT = "31f3785160739b5199560233ae459d3edcc0702e"
 LICENSE_SHA256 = "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
 HOOK_DIR = ".git/devstatus-hooks"
+FIRST_RELEASE = "608c74051fdb17eeac2a448730c2625c82ddb940"
+FIRST_PORTFOLIO = "a9525beff132ccf2fecc9ec63197182631272e8bb4ef6abade02c0ceb9a7aae7"
 FILES = frozenset("""
-.gitignore AGENTS.md LICENSE A_REVIEW.md A_STAGE.md COMPONENTS.md COMPONENT_REVIEW.md
-PLAN.md README.md REQUIREMENTS.md ROADMAP.md binding.json devstatus.py
-portfolio.json portfolio.py portfolio_check.py portfolio_demo.py portfolio_expectations.json
-portfolio_questions.json portfolio_reader.js project-status projects.json receipt.schema.json
-repo status test_isolation.py test_portfolio.py test_status.py
-B_STAGE.md project-docs documents.py documents_demo.py test_documents.py materials.py materials.openapi.json test_materials.py
-C_STAGE.md project-check impact.py impact_git.py impact_demo.py test_impact.py
-D_STAGE.md project-handoff project-rehearse handoff.py recovery.py test_handoff.py
-test_consistency.py journal.py project-work test_journal.py task_context.py context_eval.py test_context.py
+.gitignore AGENTS.md CONTRIBUTING.md LICENSE
+README.md binding.json context_eval.py devstatus.py
+docs/agent-integration.md docs/architecture.md docs/cli.md docs/getting-started.md
+docs/verification.md documents.py documents_demo.py handoff.py
+impact.py impact_demo.py impact_git.py journal.py
+materials.openapi.json materials.py portfolio.json portfolio.py
+portfolio_check.py portfolio_demo.py portfolio_expectations.json portfolio_questions.json
+portfolio_reader.js project-check project-docs project-handoff
+project-rehearse project-status project-work projects.json
+receipt.schema.json recovery.py repo status
+task_context.py tests/test_consistency.py tests/test_context.py tests/test_documents.py
+tests/test_handoff.py tests/test_impact.py tests/test_isolation.py tests/test_journal.py
+tests/test_materials.py tests/test_portfolio.py tests/test_status.py
 """.split())
 POLICY = {
     "devstatus.root": str(ROOT), "core.hooksPath": HOOK_DIR,
@@ -173,8 +179,17 @@ def installed():
         require(regular(hook) == code and os.access(hook, os.X_OK), "missing or stale Git guard")
 
 
-def inspect_file(name, raw):
-    require(name in FILES, "unregistered product path: " + name)
+def paths_for(revision):
+    # Only the immutable first release has the previous layout. Allow its paths
+    # while removing them from that checkout, never in a newly staged tree.
+    if revision == FIRST_RELEASE:
+        names = git("ls-tree", "-r", "--name-only", "-z", FIRST_RELEASE)
+        return FILES.union(names.decode().split("\0")[:-1])
+    return FILES
+
+
+def inspect_file(name, raw, allowed=FILES):
+    require(name in allowed, "unregistered product path: " + name)
     text = raw.decode()
     require("\0" not in text and not FORBIDDEN.search(text), "private or cross-project data: " + name)
     if name == "LICENSE":
@@ -186,9 +201,11 @@ def inspect_file(name, raw):
                 "changes": {"DS-01": {"requires": ["tool"], "target": "local-cli",
                                       "records": ".local/DS-01.json"}}}}, "unexpected project")
     elif name == "portfolio.json":
+        prior = allowed != FILES and hashlib.sha256(raw).hexdigest() == FIRST_PORTFOLIO
+        prefix = ".local/portfolio-demo-v2/" if prior else ".local/portfolio-demo-v3/"
         for key, row in json.loads(text)["projects"].items():
             require(re.fullmatch(r"\w[\w.-]*", key)
-                    and row["root"] == ".local/portfolio-demo-v2/" + key, "external sample")
+                    and row["root"] == prefix + key, "external sample")
             paths = [r["root"] for r in row["repositories"].values()]
             paths += [c["records"] for c in row["changes"].values()]
             require(all(not Path(p).is_absolute() and ".." not in Path(p).parts for p in paths),
@@ -196,6 +213,7 @@ def inspect_file(name, raw):
 
 
 def inspect_tree(tree, seen):
+    allowed = paths_for(tree)
     present = set()
     entries = git("ls-tree", "-rz", tree) if tree else git("ls-files", "--stage", "-z")
     for entry in entries.split(b"\0")[:-1]:
@@ -207,11 +225,11 @@ def inspect_tree(tree, seen):
             require(stage == b"0", "unmerged index")
             kind = b"blob"
         name = path.decode()
-        require(mode in (b"100644", b"100755") and kind == b"blob" and name in FILES,
+        require(mode in (b"100644", b"100755") and kind == b"blob" and name in allowed,
                 "unregistered or linked path: " + name)
         present.add(name)
         if (name, oid) not in seen:
-            inspect_file(name, git("cat-file", "blob", oid))
+            inspect_file(name, git("cat-file", "blob", oid), allowed)
             seen.add((name, oid))
     # The original GitHub commit predates the product and contains only its license.
     if tree == LICENSE_ROOT and present == {"LICENSE"}:
@@ -222,15 +240,18 @@ def inspect_tree(tree, seen):
 def inventory():
     """Cover product files even when there is no first commit yet."""
     names = git("ls-files", "--cached", "--others", "--exclude-standard", "-z").decode()
-    unknown = set(names.split("\0")[:-1]) - FILES
+    allowed = paths_for(head())
+    unknown = set(names.split("\0")[:-1]) - allowed
     require(not unknown, f"unregistered paths: {sorted(unknown)}")
     result = {}
-    for name in sorted(FILES):
+    for name in sorted(allowed):
         path = ROOT / name
+        for parent in path.relative_to(ROOT).parents:
+            require(not (ROOT / parent).is_symlink(), "linked product directory")
         if not os.path.lexists(path):
             continue
         data = regular(path)
-        inspect_file(name, data)
+        inspect_file(name, data, allowed)
         result[name] = [path.stat().st_mode, hashlib.sha256(data).hexdigest()]
     return result
 
@@ -267,7 +288,7 @@ def clean():
 
 def acquire(task, files):
     require(re.fullmatch(r"[\w.-]{1,100}", task), "invalid task name")
-    require(len(files) == len(set(files)) and set(files) <= FILES, "invalid task paths")
+    require(len(files) == len(set(files)) and set(files) <= paths_for(head()), "invalid task paths")
     require(not os.path.lexists(LOCK), "another DevStatus task is active")
     audit()
     token = secrets.token_hex(16)

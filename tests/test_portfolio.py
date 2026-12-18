@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
 import devstatus as ds
 import portfolio
 import portfolio_check
@@ -220,7 +220,7 @@ class PortfolioTests(unittest.TestCase):
             self.query()
 
     def test_manuals_partial_task_failed_test_and_unicode_paths(self):
-        docs = self.base / "demo/manuals/文档 1"
+        docs = self.base / "demo/manuals/Guides 1"
         first = self.query("manuals", "DOC-9")
         self.assertEqual(first["workspace"]["coverage"]["task"], "PARTIAL")
         self.assertEqual(first["verification"]["verdict"], "FAIL")
@@ -229,7 +229,7 @@ class PortfolioTests(unittest.TestCase):
         second = self.query("manuals", "DOC-9")
         self.assertEqual(second["verification"]["applicability"], "MATCH")
         self.assertNotEqual(first["workspace"]["input_sha256"], second["workspace"]["input_sha256"])
-        (docs / "docs/new\n章节.md").write_text("new in scope")
+        (docs / "docs/new\nchapter.md").write_text("new in scope")
         self.assertEqual(self.query("manuals", "DOC-9")["verification"]["applicability"], "STALE")
 
     def test_lab_unborn_head_missing_receipt_and_empty_repository(self):
@@ -371,10 +371,10 @@ class PortfolioTests(unittest.TestCase):
 
     def test_non_demo_id_and_renamed_repository(self):
         root = self.base / "demo/lab"
-        (root / "drafts").rename(root / "未提交 的文档")
+        (root / "drafts").rename(root / "uncommitted documents")
         def rename(projects):
             project = projects["research-8"] = projects.pop("lab")
-            project["repositories"]["trial"]["root"] = "未提交 的文档"
+            project["repositories"]["trial"]["root"] = "uncommitted documents"
             project["changes"]["IDEA-42"] = project["changes"].pop("NEW-7")
         self.config(rename)
         row = self.query("research-8", "IDEA-42")
@@ -426,7 +426,7 @@ class OfflineCheckTests(unittest.TestCase):
                 self.assertEqual(pair["python"]["score"], 4)
                 self.assertEqual(pair["node"]["score"], 4)
                 self.assertEqual(pair["python"]["status_sha256"], pair["node"]["status_sha256"])
-            guide = base / ".local/portfolio-demo-v2/templates/app/guide.md"
+            guide = base / ".local/portfolio-demo-v3/templates/app/guide.md"
             guide.write_text("changed without re-verification")
             report = json.loads(run("portfolio_check.py", 1))
             self.assertEqual(report["verdict"], "FAIL")

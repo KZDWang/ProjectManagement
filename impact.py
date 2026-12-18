@@ -467,23 +467,23 @@ def pass_count(proof):
 
 def summary(report):
     scope = report["scope"]
-    lines = [f"{scope['project']} · {scope['change']}　{report['verdict']}"]
+    lines = [f"{scope['project']} · {scope['change']}  {report['verdict']}"]
     prior = report["prior_verification"]
-    lines.append(f"任务决定 {report['decision']['state']}　历史验证 {prior['verdict']} / "
-                 f"{prior['applicability']}　严格检查不授予继续或发布权限。")
+    lines.append(f"Decision {report['decision']['state']}  Previous verification {prior['verdict']} / "
+                 f"{prior['applicability']}  A check grants no permission to resume or release.")
     for item in report.get("permissions", []):
-        lines.append(f"当前权限 {item['repo']}/{item['path']} {item['mode']}　Git 仅记录执行位")
+        lines.append(f"Current mode {item['repo']}/{item['path']} {item['mode']}  Git tracks only the executable bit")
     for item in report.get("changes", []):
         row = item["registration"]
-        label = "未登记" if not row else "、".join(row.get("purposes", ["免改申请"]))
+        label = "Unregistered" if not row else ", ".join(row.get("purposes", ["exemption requested"]))
         layers = " ".join(k + "/" + v["kind"] for k, v in item["layers"].items())
-        lines.append(f"{item['repo']}/{item['path']}　{layers}　{label}")
+        lines.append(f"{item['repo']}/{item['path']}  {layers}  {label}")
     if "evidence" in report:
         proof = report["evidence"]
-        lines.append(f"回执中记录通过 {pass_count(proof)}　"
-                     f"版本匹配 {'是' if proof['matching'] else '未确认'}")
+        lines.append(f"Passing checks {pass_count(proof)}  "
+                     f"Version match {'yes' if proof['matching'] else 'unconfirmed'}")
     for gap in report["issues"]:
-        lines.append(gap["code"] + "　" + " ".join(f"{k}={v}" for k, v in gap.items() if k != "code"))
+        lines.append(gap["code"] + "  " + " ".join(f"{k}={v}" for k, v in gap.items() if k != "code"))
     return "\n".join(map(ds.display, lines))
 
 

@@ -66,7 +66,7 @@ def capture(registry, project, task):
     selected = portfolio.select(config, registry.parent, project, task)
     boundary = selected.boundary
     root = boundary.root
-    require(root.is_relative_to(ds.BASE / ".local/portfolio-demo-v2") or
+    require(root.is_relative_to(ds.BASE / ".local/portfolio-demo-v3") or
             root.relative_to(ds.BASE).parts[0].startswith(".test-"), "not a local example")
     row = config["projects"][project]
     reduced = dict(root="sample", deny=row["deny"], changes={task: row["changes"][task]},
@@ -351,7 +351,7 @@ START_MODULES = ("devstatus", "portfolio", "materials", "documents", "impact_git
 START_FILES = tuple(name + ".py" for name in START_MODULES) + ("project-work",)
 START_SCOPE = dict(project="harbor", change="K4")
 START_RESOURCE = "sample/app/fields.json"
-START_REQUEST = "接手 harbor K4「spec」"
+START_REQUEST = "resume harbor K4 [spec]"
 START_PROFILES = {
     "single/1": dict(command="ask", packet=dict(request=START_REQUEST)),
     "current/2": dict(command="ask-loop", packet=dict(request=START_REQUEST, current=True,
@@ -458,7 +458,7 @@ def startup_data(original, live):
     app = original / "sample/app"
     app.mkdir(parents=True)
     ds.git(app, "init", "-q", "--template=", "--initial-branch=main")
-    resource = dict(columns=["标题", "日期"], layout="local/1")
+    resource = dict(columns=["title", "date"], layout="local/1")
     change = dict(requires=["app"], target="offline", records="records/K4.json")
     row = dict(root="sample", deny=["private"], changes={"K4": change}, repositories={"app": dict(root="app")})
     registry = dict(schema="portfolio/1", projects={"harbor": row})
@@ -466,10 +466,10 @@ def startup_data(original, live):
     journal.replace(original, "portfolio.json", registry)
     log = journal.Journal(original / "portfolio.json", "harbor", "K4")
     expected = [
-        dict(id="g", kind="REGISTER", actor="registrar", text="保持两列", writes=["preview"]),
-        dict(id="l", kind="LIMIT", actor="owner", text="只预览", action="publish"),
-        dict(id="c", kind="CHOOSE", actor="worker", text="临时选择-72"),
-        dict(id="s", kind="START", actor="worker", text="核对标题", input="旧港,3")]
+        dict(id="g", kind="REGISTER", actor="registrar", text="Keep two columns", writes=["preview"]),
+        dict(id="l", kind="LIMIT", actor="owner", text="Preview only", action="publish"),
+        dict(id="c", kind="CHOOSE", actor="worker", text="temporary-choice-72"),
+        dict(id="s", kind="START", actor="worker", text="Check title", input="Old Harbor,3")]
     view = log.show()
     for item in expected:
         view = log.update(view["cursor"], dict(item, object="spec"))
@@ -571,7 +571,7 @@ class Startup:
                 result["execution"] == "NOT_GRANTED" and result["pending"] == ["s"] and
                 result["active"] == dict(objects={"spec": "g"}, limits={"spec:publish": "l"},
                                          decisions={}, choices=state["choices"]) and
-                result["next_step"] == "在途尝试结果未知，先查回执，禁止重发。" and
+                result["next_step"] == "Outcome unknown. Check the receipt first. Do not retry." and
                 result["control"] == view["handoff"]["control"] and result["strict"] == "BLOCKED",
                 "terminal work or controls mismatch")
         actual = {r["id"]: r for r in result["events"]}
@@ -579,7 +579,7 @@ class Startup:
                 all(actual.get(r["id"]) == r for r in state["history"] if r["id"] in ("g", "l", "s", "c")),
                 "terminal evidence mismatch")
         revoked = view["head"] != self.restored_head
-        require(("临时选择-72" in json.dumps(result, ensure_ascii=False)) != revoked and
+        require(("temporary-choice-72" in json.dumps(result, ensure_ascii=False)) != revoked and
                 (actual["c"]["applicability"] == "REVOKED" if revoked else actual["c"]["active"]),
                 "authorization not reflected in terminal")
         self.active = release
@@ -597,7 +597,7 @@ class Startup:
 
     def revoke(self):
         view = self.log.update(self.anchor, dict(id="v", kind="REVOKE", ref="c", actor="owner",
-                                                object="spec", text="撤销查看临时选择"))
+                                                object="spec", text="Revoke access to temporary choice"))
         self.anchor = view["cursor"]
         return view["head"]
 
@@ -668,7 +668,7 @@ class ReceiveTrial:
         self.lock = threading.Lock()
         self.keys = {role: secrets.token_hex(24) for role in ("owner", "sender", "inspector", *WORKERS)}
         self.head = None
-        self._commit(dict(input=dict(revision=1, title="合成标题"), jobs={}, target={}, audit=[]))
+        self._commit(dict(input=dict(revision=1, title="Sample title"), jobs={}, target={}, audit=[]))
 
     def __enter__(self):
         return self
@@ -870,7 +870,7 @@ class ReceiveTrial:
 
 
 def local_inventory(state, at):
-    """Recover the P5 records, including work absent from any caller's list."""
+    """Recover the receiver records, including work absent from any caller's list."""
     history = {root: [] for root in state["jobs"]}
     history[None] = []
     for n, event in enumerate(state["audit"], 1):
@@ -963,7 +963,7 @@ print(json.dumps(recovery.local_inventory(state, int(sys.argv[4])), separators=(
 
 
 def cold_inventory(trial, at):
-    # Give a fresh interpreter only a read-only descriptor to the pinned P5 original.
+    # Give a fresh interpreter only a read-only descriptor to the pinned receiver record.
     # No caller refs, view, tokens, expected results or arbitrary paths cross this boundary.
     with tempfile.TemporaryDirectory(prefix=".test-inventory-", dir=ds.BASE) as empty:
         with ds.reader(trial.folder / "receiver.json", ds.local_path) as (src, info):
@@ -1110,7 +1110,7 @@ def rehearse_receive():
 
 
 def rehearse_patrol():
-    """Seed a private P5 fixture, then compare two read paths at the same receiver head."""
+    """Seed a private receiver fixture, then compare two read paths at the same receiver head."""
     with ReceiveTrial() as trial:
         def call(role, op, **fields):
             return trial.call(trial.keys[role], dict(op=op, **fields))
@@ -1193,10 +1193,10 @@ def main():
                 "usage: project-rehearse PROJECT CHANGE [--text]")
         result = rehearse(ds.BASE / "portfolio.json", *args[:2])
         if len(args) == 3:
-            print(f"{args[0]} · {args[1]}　恢复 {result['reproduction']}　"
-                  f"严格检查 {result['strict']}　任务决定 {result['decision']}")
-            print(f"已比对 {len(result['files'])} 份文件的内容与权限，临时目录已移除。")
-            print(f"交接状态摘要　{result['restored_sha256']}")
+            print(f"{args[0]} · {args[1]}  Restored {result['reproduction']}  "
+                  f"Strict check {result['strict']}  Decision {result['decision']}")
+            print(f"Compared {len(result['files'])} files by content and mode. Temporary directory removed.")
+            print(f"Restored state digest  {result['restored_sha256']}")
         else:
             print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0
