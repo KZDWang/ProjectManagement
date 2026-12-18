@@ -1,0 +1,425 @@
+#!/usr/bin/python3 -IB
+"""Local DevStatus Git policy. The installed hooks are private copies of this file."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import subprocess
+import sys
+
+URL = "https://github.com/KZDWang/ProjectManagement.git"
+CLT = Path("/Library/Developer/CommandLineTools/usr/bin/git")
+GIT = CLT if CLT.is_file() else "/usr/bin/git"
+REF = "refs/heads/main"
+UPSTREAM = "refs/remotes/origin/main"
+HOOKS = ("pre-commit", "prepare-commit-msg", "pre-merge-commit", "pre-push")
+SCRIPT = Path(__file__).resolve()
+HOOK = SCRIPT.name if SCRIPT.name in HOOKS else None
+ROOT = SCRIPT.parents[2] if HOOK else SCRIPT.parent
+DOT = ROOT / ".git"
+LOCK = DOT / "devstatus-task.json"
+BASELINE = DOT / "devstatus-files.json"
+LICENSE_ROOT = "31f3785160739b5199560233ae459d3edcc0702e"
+LICENSE_SHA256 = "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+HOOK_DIR = ".git/devstatus-hooks"
+FILES = frozenset("""
+.gitignore AGENTS.md LICENSE A_REVIEW.md A_STAGE.md COMPONENTS.md COMPONENT_REVIEW.md
+PLAN.md README.md REQUIREMENTS.md ROADMAP.md binding.json devstatus.py
+portfolio.json portfolio.py portfolio_check.py portfolio_demo.py portfolio_expectations.json
+portfolio_questions.json portfolio_reader.js project-status projects.json receipt.schema.json
+repo status test_isolation.py test_portfolio.py test_status.py
+B_STAGE.md project-docs documents.py documents_demo.py test_documents.py materials.py materials.openapi.json test_materials.py
+C_STAGE.md project-check impact.py impact_git.py impact_demo.py test_impact.py
+D_STAGE.md project-handoff project-rehearse handoff.py recovery.py test_handoff.py
+test_consistency.py journal.py project-work test_journal.py task_context.py context_eval.py test_context.py
+""".split())
+POLICY = {
+    "devstatus.root": str(ROOT), "core.hooksPath": HOOK_DIR,
+    "remote.origin.fetch": REF + ":" + UPSTREAM,
+    "branch.main.remote": "origin", "branch.main.merge": REF,
+    "branch.main.pushRemote": "origin", "remote.pushDefault": "origin",
+    "pull.ff": "only", "push.default": "simple", "push.followTags": "false",
+    "fetch.recurseSubmodules": "false", "http.followRedirects": "false",
+    # No raw network or local-file transports. Only sync() enables HTTPS for one command.
+    "protocol.allow": "never", "protocol.https.allow": "never",
+}
+FORBIDDEN = re.compile(
+    r"(?i)(?:/user[s]/|/hom[e]/|fil[e]://|(?<!\w)~[/\\]|\]\(<?\.\./|japan[e]se|\bjl[-_]?06\b|"
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{32,}|github_pat_[a-z0-9_]{40,})"
+)
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def git(*args, extra=None, optional=False):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "DEVSTATUS_"))}
+    env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0")
+    env.update(extra or {})
+    result = subprocess.run([GIT, "-C", ROOT, *args], env=env,
+                            stdout=subprocess.PIPE, timeout=120)
+    if optional and result.returncode == 1:
+        return b""
+    require(result.returncode == 0, "Git operation failed")
+    return result.stdout
+
+
+def config(key, *, local=False):
+    scope = ("--local", "--no-includes") if local else ()
+    return git("config", *scope, "--get-all", key, optional=True).decode().splitlines()
+
+
+def regular(path):
+    st = path.lstat()
+    require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1, f"linked or special file: {path.name}")
+    return path.read_bytes()
+
+
+def check_git_tree(dot, guard=None):
+    """Preflight local metadata before Git can interpret it. Never follow links."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+    def walk(path, fd):
+        try:
+            for name in os.listdir(fd):
+                child = path / name
+                if guard:
+                    guard(child)
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode):
+                    walk(child, os.open(name, flags, dir_fd=fd))
+                else:
+                    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+                            "linked or special Git metadata")
+        finally:
+            os.close(fd)
+
+    if guard:
+        guard(dot)
+    walk(dot, os.open(dot, flags))
+    for name in ("commondir", "gitdir", "worktrees", "objects/info/alternates",
+                 "objects/info/http-alternates", "config.worktree", "info/grafts", "shallow"):
+        require(not os.path.lexists(dot / name), "shared or redirected Git metadata")
+    replacements = dot / "refs/replace"
+    require(not replacements.exists() or not any(replacements.iterdir()), "replacement refs")
+    packed = dot / "packed-refs"
+    if packed.exists():
+        with packed.open("rb") as stream:
+            require(not any(b" refs/replace/" in line for line in stream), "replacement refs")
+
+
+def identity():
+    require(Path.cwd() == ROOT and ROOT.name == "DevStatus"
+            and DOT.is_dir() and not DOT.is_symlink(), "wrong product root")
+    check_git_tree(DOT)
+    regular(DOT / "config")
+    require(not git("config", "--no-includes", "--file", str(DOT / "config"), "--name-only",
+                    "--get-regexp", r"^(include(if)?\.|core\.(worktree|excludesfile|attributesfile)$)",
+                    optional=True), "external local Git configuration")
+    require(git("rev-parse", "--show-toplevel", "--absolute-git-dir").decode().splitlines()
+            == [str(ROOT), str(DOT)], "unexpected worktree or Git directory")
+    require(git("symbolic-ref", "-q", "HEAD").strip() == REF.encode(), "main is required")
+    require(git("remote") == b"origin\n", "only origin is allowed")
+    require(config("remote.origin.url") == [URL] and config("remote.origin.pushurl") in ([], [URL]),
+            "wrong origin URL")
+    for flag in ([], ["--push"]):
+        require(git("remote", "get-url", *flag, "--all", "origin") == (URL + "\n").encode(),
+                "rewritten or multiple remote URLs")
+    require(not git("config", "--name-only", "--get-regexp",
+                    r"^(remote\.origin\.(mirror|push|receivepack|uploadpack|proxy)|"
+                    r"core\.worktree|submodule\..*|url\..*\.(pushinsteadof|insteadof))$",
+                    optional=True), "unexpected Git routing")
+    require(not any((DOT / p).exists() for p in
+                    ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge")),
+            "unfinished Git operation")
+
+
+def install():
+    require(config("devstatus.root") in ([], [str(ROOT)]), "different registered root")
+    require(config("core.hooksPath") in ([], [HOOK_DIR]), "another hook policy is active")
+    directory = ROOT / HOOK_DIR
+    require(not directory.is_symlink(), "linked hook directory")
+    directory.mkdir(mode=0o700, exist_ok=True)
+    for name in HOOKS:
+        path = directory / name
+        if os.path.lexists(path):
+            regular(path)
+        temp = directory / (name + ".new")
+        with temp.open("xb") as out:
+            out.write(regular(SCRIPT))
+        temp.chmod(0o700)
+        temp.replace(path)
+    for key, value in POLICY.items():
+        git("config", "--local", "--replace-all", key, value)
+    if not os.path.lexists(BASELINE):
+        save_baseline(inventory())
+
+
+def installed():
+    for key, value in POLICY.items():
+        require(config(key, local=True) == [value], "wrong local setting: " + key)
+        # Local scalar settings override inherited preferences. Ref mappings can accumulate.
+        if key in ("remote.origin.fetch", "branch.main.merge", "core.hooksPath", "devstatus.root"):
+            require(config(key) == [value], "conflicting Git setting: " + key)
+    require(not (ROOT / HOOK_DIR).is_symlink(), "linked hook directory")
+    code = regular(ROOT / "repo")
+    for name in HOOKS:
+        hook = ROOT / HOOK_DIR / name
+        require(regular(hook) == code and os.access(hook, os.X_OK), "missing or stale Git guard")
+
+
+def inspect_file(name, raw):
+    require(name in FILES, "unregistered product path: " + name)
+    text = raw.decode()
+    require("\0" not in text and not FORBIDDEN.search(text), "private or cross-project data: " + name)
+    if name == "LICENSE":
+        require(hashlib.sha256(raw).hexdigest() == LICENSE_SHA256, "unexpected license text")
+    elif name == "binding.json":
+        require(json.loads(text) == {"project": "devstatus", "change": "DS-01"}, "wrong binding")
+    elif name == "projects.json":
+        require(json.loads(text) == {"devstatus": {"repositories": {"tool": {"root": "."}},
+                "changes": {"DS-01": {"requires": ["tool"], "target": "local-cli",
+                                      "records": ".local/DS-01.json"}}}}, "unexpected project")
+    elif name == "portfolio.json":
+        for key, row in json.loads(text)["projects"].items():
+            require(re.fullmatch(r"\w[\w.-]*", key)
+                    and row["root"] == ".local/portfolio-demo-v2/" + key, "external sample")
+            paths = [r["root"] for r in row["repositories"].values()]
+            paths += [c["records"] for c in row["changes"].values()]
+            require(all(not Path(p).is_absolute() and ".." not in Path(p).parts for p in paths),
+                    "external sample path")
+
+
+def inspect_tree(tree, seen):
+    present = set()
+    entries = git("ls-tree", "-rz", tree) if tree else git("ls-files", "--stage", "-z")
+    for entry in entries.split(b"\0")[:-1]:
+        meta, path = entry.split(b"\t", 1)
+        if tree:
+            mode, kind, oid = meta.split()
+        else:
+            mode, oid, stage = meta.split()
+            require(stage == b"0", "unmerged index")
+            kind = b"blob"
+        name = path.decode()
+        require(mode in (b"100644", b"100755") and kind == b"blob" and name in FILES,
+                "unregistered or linked path: " + name)
+        present.add(name)
+        if (name, oid) not in seen:
+            inspect_file(name, git("cat-file", "blob", oid))
+            seen.add((name, oid))
+    # The original GitHub commit predates the product and contains only its license.
+    if tree == LICENSE_ROOT and present == {"LICENSE"}:
+        return
+    require({"AGENTS.md", ".gitignore", "repo"} <= present, "missing isolation controls")
+
+
+def inventory():
+    """Cover product files even when there is no first commit yet."""
+    names = git("ls-files", "--cached", "--others", "--exclude-standard", "-z").decode()
+    unknown = set(names.split("\0")[:-1]) - FILES
+    require(not unknown, f"unregistered paths: {sorted(unknown)}")
+    result = {}
+    for name in sorted(FILES):
+        path = ROOT / name
+        if not os.path.lexists(path):
+            continue
+        data = regular(path)
+        inspect_file(name, data)
+        result[name] = [path.stat().st_mode, hashlib.sha256(data).hexdigest()]
+    return result
+
+
+def save_baseline(files):
+    temp = BASELINE.with_suffix(".new")
+    with temp.open("x") as f:
+        json.dump(files, f, sort_keys=True)
+    temp.replace(BASELINE)
+
+
+def version(files):
+    return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+
+
+def audit(allowed=()):
+    before, current = json.loads(regular(BASELINE)), inventory()
+    changed = {name for name in before.keys() | current.keys()
+               if before.get(name) != current.get(name)}
+    unexpected = changed.difference(allowed)
+    require(not unexpected, f"changes outside task: {sorted(unexpected)}, version {version(current)}")
+    return current
+
+
+def head():
+    return git("rev-parse", "--verify", "--quiet", "HEAD", optional=True).strip().decode()
+
+
+def clean():
+    require(head(), "main has no commits")
+    require(not git("status", "--porcelain", "-z", "--untracked-files=all",
+                    "--ignore-submodules=none"), "local changes exist")
+
+
+def acquire(task, files):
+    require(re.fullmatch(r"[\w.-]{1,100}", task), "invalid task name")
+    require(len(files) == len(set(files)) and set(files) <= FILES, "invalid task paths")
+    require(not os.path.lexists(LOCK), "another DevStatus task is active")
+    audit()
+    token = secrets.token_hex(16)
+    row = {"task": task, "files": sorted(files), "head": head(),
+           "key": hashlib.sha256(token.encode()).hexdigest()}
+    with LOCK.open("x") as f:
+        json.dump(row, f)
+    return token
+
+
+def owner(token):
+    row = json.loads(regular(LOCK))
+    require(secrets.compare_digest(row["key"], hashlib.sha256(token.encode()).hexdigest()),
+            "task credential mismatch")
+    return row
+
+
+def release(token):
+    owner(token)
+    LOCK.unlink()
+
+
+def approved(token, tree):
+    row = owner(token)
+    require(row["head"] == head() and row["files"], "task has no matching base")
+    audit(row["files"])
+    require(git("write-tree").strip().decode() == tree, "staged version changed")
+    files = git("diff", "--cached", "--no-renames", "--name-only", "-z").decode().split("\0")[:-1]
+    require(sorted(files) == row["files"], "staged changes do not exactly match task paths")
+    git("diff", "--cached", "--check")
+    for name in files:
+        if os.path.lexists(ROOT / name):
+            inspect_file(name, regular(ROOT / name))
+    require(not git("diff", "--name-only", "-z", "--", *files), "reviewed paths changed on disk")
+    inspect_tree(tree, set())
+
+
+def history(tip, base=None):
+    if base:
+        git("merge-base", "--is-ancestor", base, tip)
+    seen = set()
+    commits = git("rev-list", "--parents", tip, *(["^" + base] if base else []))
+    for row in commits.decode().splitlines():
+        items = row.split()
+        require(len(items) <= 2, "unreviewed merge history")
+        require(not FORBIDDEN.search(git("log", "-1", "--format=%B%n%an%n%ae%n%cn%n%ce",
+                                         items[0]).decode()), "private commit message or identity")
+        inspect_tree(items[0], seen)
+
+
+def hook(args):
+    token = os.getenv("DEVSTATUS_TOKEN", "")
+    require(token, "use the DevStatus repo command")
+    if HOOK == "pre-push":
+        require(args == ["origin", URL] and owner(token)["task"] == "sync-push"
+                and not owner(token)["files"],
+                "invalid push target or task")
+        rows = sys.stdin.read().splitlines()
+        if not rows:
+            return
+        require(len(rows) == 1, "exactly one ref is required")
+        source, tip, dest, previous = rows[0].split()
+        require(source == dest == REF and tip == head() == owner(token)["head"] and tip,
+                "only main to main may be pushed")
+        clean()
+        audit()
+        history(tip, None if previous == "0" * len(tip) else previous)
+    else:
+        require(HOOK != "pre-merge-commit", "merge commits disabled")
+        approved(token, os.getenv("DEVSTATUS_TREE", ""))
+
+
+def sync(action):
+    clean()
+    token = acquire("sync-" + action, [])
+    try:
+        local = owner(token)["head"]
+        clean()
+        require(head() == local, "local main changed")
+        env = {"GIT_ALLOW_PROTOCOL": "https", "DEVSTATUS_TOKEN": token}
+        if action == "push":
+            history(local)
+            git("push", "--no-follow-tags", "--recurse-submodules=no", "origin",
+                REF + ":" + REF, extra=env)
+        else:
+            git("fetch", "--no-tags", "--no-recurse-submodules", "origin",
+                REF + ":" + UPSTREAM, extra=env)
+            new = git("rev-parse", "--verify", UPSTREAM).strip().decode()
+            history(new, local)
+            require(not git("diff", "--name-only", local, new, "--", "repo", "AGENTS.md", ".gitignore"),
+                    "incoming changes to isolation controls need review")
+            clean()
+            require(head() == local, "local main changed during fetch")
+            git("merge", "--ff-only", "--no-overwrite-ignore", new)
+            require(head() == new, "unexpected HEAD after pull")
+            clean()
+            save_baseline(inventory())
+        print(action, URL, REF, head())
+    finally:
+        release(token)
+
+
+def main(args):
+    if not HOOK:
+        require(not any(k in os.environ for k in
+                        ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+                         "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES")),
+                "unexpected Git environment")
+    identity()
+    if not HOOK and args == ["install"]:
+        install()
+    installed()
+    if HOOK:
+        hook(args)
+    elif args in (["check"], ["install"]):
+        print("DevStatus", ROOT, "main", head() or "(unborn)", URL)
+        task = json.loads(regular(LOCK)) if os.path.lexists(LOCK) else None
+        print("task:", task["task"] if task else "none")
+        audit(task["files"] if task else ())
+        if git("diff", "--cached", "--name-only", "-z"):
+            inspect_tree(None, set())
+            print("index contains staged changes")
+        print("local policy and visible paths OK")
+    elif len(args) == 2 and args[0] == "reconcile":
+        require(not os.path.lexists(LOCK) and not git("diff", "--cached", "--name-only", "-z"),
+                "active task or nonempty index")
+        current = inventory()
+        require(args[1] == version(current), "unreviewed product version")
+        save_baseline(current)
+    elif len(args) >= 3 and args[0] == "begin":
+        require(not git("diff", "--cached", "--name-only", "-z"), "pre-existing staged changes")
+        print(acquire(args[1], args[2:]))
+    elif len(args) == 2 and args[0] == "end":
+        row = owner(args[1])
+        require(row["files"], "cannot end a sync operation")
+        save_baseline(audit(row["files"]))
+        release(args[1])
+    elif len(args) == 4 and args[0] == "commit":
+        _, token, tree, message = args
+        require(not FORBIDDEN.search(message), "private commit message")
+        approved(token, tree)
+        print(git("commit", "-m", message,
+                  extra={"DEVSTATUS_TOKEN": token, "DEVSTATUS_TREE": tree}).decode().strip())
+    elif args in (["push"], ["pull"]):
+        sync(args[0])
+    else:
+        raise ValueError("expected check, install, reconcile HASH, begin TASK FILE..., end TOKEN, "
+                         "commit TOKEN TREE MESSAGE, push or pull")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+        sys.exit("DevStatus blocked: " + str(exc))

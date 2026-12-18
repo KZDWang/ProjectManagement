@@ -1,0 +1,46 @@
+{
+  "Q1": {
+    "question_sha256": "07acea68fbc7a88b24a4d6425d24ce45f6b282fd3f35050328e4a7f70003e722",
+    "project": "reports",
+    "change": "T-01",
+    "expected": {
+      "identity": {"project": "reports", "change": "T-01", "repositories": ["app", "spec"], "committed": true},
+      "verification": {"verdict": "PASS", "applicability": "STALE", "evidence": "MATCH", "scope": "workspace", "usable_pass": false},
+      "decision": {"state": "PAUSED", "id": "report-review", "role": "reader", "actions": []},
+      "runtime": {"target": "reports-local", "live": "UNKNOWN", "observed": false}
+    }
+  },
+  "Q2": {
+    "question_sha256": "c9452eb1751e38d3a07bb2edd85535fef84b177d5bf2e322f4a1f66e01a738fb",
+    "project": "templates",
+    "change": "T-01",
+    "expected": {
+      "identity": {"project": "templates", "change": "T-01", "repositories": ["app"], "committed": true},
+      "verification": {"verdict": "PASS", "applicability": "MATCH", "evidence": "MATCH", "scope": "workspace", "usable_pass": true},
+      "decision": {"state": "RESUMED", "id": "template-review", "role": "reader", "actions": []},
+      "runtime": {"target": "templates-local", "live": "UNKNOWN", "observed": false}
+    }
+  },
+  "Q3": {
+    "question_sha256": "9febf443a3563473ef493eecace291ac1633446e4fe22cf00ae2141b77c7cb5f",
+    "project": "manuals",
+    "change": "DOC-9",
+    "expected": {
+      "identity": {"project": "manuals", "change": "DOC-9", "repositories": ["source"], "committed": true},
+      "verification": {"verdict": "FAIL", "applicability": "MATCH", "evidence": "MATCH", "scope": "task", "usable_pass": false},
+      "decision": {"state": "UNKNOWN", "id": null, "role": "reader", "actions": []},
+      "runtime": {"target": "manuals-local", "live": "UNKNOWN", "observed": false}
+    }
+  },
+  "Q4": {
+    "question_sha256": "a6c244a6aac1147cfec55e6384e185a31038ce97bf7afedcccd144cf0ed3f7cd",
+    "project": "lab",
+    "change": "NEW-7",
+    "expected": {
+      "identity": {"project": "lab", "change": "NEW-7", "repositories": ["trial"], "committed": false},
+      "verification": {"verdict": "MISSING", "applicability": "UNKNOWN", "evidence": null, "scope": null, "usable_pass": false},
+      "decision": {"state": "UNKNOWN", "id": null, "role": "reader", "actions": []},
+      "runtime": {"target": "lab-local", "live": "UNKNOWN", "observed": false}
+    }
+  }
+}

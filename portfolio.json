@@ -1,0 +1,56 @@
+{
+  "schema": "portfolio/1",
+  "projects": {
+    "reports": {
+      "root": ".local/portfolio-demo-v2/reports",
+      "deny": ["private"],
+      "repositories": {"spec": {"root": "spec"}, "app": {"root": "app"}},
+      "changes": {
+        "T-01": {
+          "requires": ["spec", "app"],
+          "records": "records/T-01.json",
+          "required_decisions": {"spec": ["D1", "D2", "D3", "D4", "D5"], "acceptance": ["D6"]},
+          "target": "reports-local"
+        }
+      }
+    },
+    "manuals": {
+      "root": ".local/portfolio-demo-v2/manuals",
+      "deny": ["private"],
+      "repositories": {"source": {"root": "文档 1"}},
+      "changes": {
+        "DOC-9": {
+          "requires": ["source"],
+          "scope": {"source": ["docs/"]},
+          "records": "records/DOC-9.json",
+          "target": "manuals-local"
+        }
+      }
+    },
+    "lab": {
+      "root": ".local/portfolio-demo-v2/lab",
+      "deny": ["private"],
+      "repositories": {"trial": {"root": "drafts"}},
+      "changes": {
+        "NEW-7": {
+          "requires": ["trial"],
+          "records": "records/NEW-7.json",
+          "target": "lab-local"
+        }
+      }
+    },
+    "templates": {
+      "root": ".local/portfolio-demo-v2/templates",
+      "deny": ["private"],
+      "repositories": {"app": {"root": "app"}},
+      "changes": {
+        "T-01": {
+          "requires": ["app"],
+          "records": "records/T-01.json",
+          "required_decisions": {"spec": ["D1"]},
+          "target": "templates-local"
+        }
+      }
+    }
+  }
+}

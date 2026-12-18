@@ -1,0 +1,18 @@
+{
+  "devstatus": {
+    "repositories": {
+      "tool": {
+        "root": "."
+      }
+    },
+    "changes": {
+      "DS-01": {
+        "requires": [
+          "tool"
+        ],
+        "target": "local-cli",
+        "records": ".local/DS-01.json"
+      }
+    }
+  }
+}

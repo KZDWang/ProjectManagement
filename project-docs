@@ -1,0 +1,21 @@
+#!/usr/bin/python3 -IB
+from pathlib import Path
+import json
+import sys
+
+BASE = Path(__file__).resolve().parent
+sys.path.insert(0, str(BASE))
+import documents
+
+try:
+    args = sys.argv[1:]
+    human = args[-1:] == ["--text"]
+    if human:
+        args.pop()
+    if not 2 <= len(args) <= 4:
+        raise ValueError("usage: project-docs PROJECT CHANGE [PURPOSE [VERSION]] [--text]")
+    result = documents.query(BASE / "portfolio.json", *args)
+    print(documents.summary(result) if human else json.dumps(result, indent=2, ensure_ascii=False))
+except (ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
+    print(json.dumps({"schema": documents.SCHEMA, "error": str(exc) or type(exc).__name__}))
+    raise SystemExit(2)
