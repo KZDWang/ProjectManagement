@@ -62,8 +62,10 @@ devstatus brief
 devstatus diff
 devstatus rewind          # dry run; add --yes to restore (current state is backed up to a local ref)
 
-# 8. In CI: committed receipts must match the checkout and re-pass
+# 8. In CI: receipts of open tasks must match the checkout and re-pass
 devstatus ci
+# Before a release, include closed tasks too
+devstatus ci --all
 ```
 
 Output of `devstatus brief` after someone edits `src/export/csv.py` without re-running tests:
@@ -119,8 +121,9 @@ Next step: Keep csv.reader
 ## What Is and Is Not Proof
 
 Local receipts are claims. Hooks and deny rules stop casual forgery, but an agent with a shell can always
-work around local checks. The proof is `devstatus ci`: on a clean CI checkout it requires every committed
-receipt to match the checked-out files and re-runs the task's verification command.
+work around local checks. The proof is `devstatus ci`: on a clean CI checkout it requires the receipt of every
+open task (every task, with `--all`) to match the checked-out files and re-runs its pinned verification command.
+Work that was never registered as a task is not covered.
 
 ## Deterministic Exit Codes
 

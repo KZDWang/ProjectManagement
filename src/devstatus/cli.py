@@ -245,3 +245,7 @@ def entrypoint(argv: Optional[Sequence[str]] = None) -> None:
         if exc.code == 2:
             raise SystemExit(EXIT_INVALID_ARGS)
         raise
+
+
+if __name__ == "__main__":  # `python -m devstatus.cli` (used by hook commands when not installed)
+    entrypoint()

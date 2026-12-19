@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
+import shlex
 import shutil
+import subprocess
+import sys
 import time
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -74,12 +78,60 @@ Owner controls (resume, spec adopt, limits, forced close) are refused inside age
 
 
 def _claude_hook_command(store: ProjectStore) -> str:
-    """Resolve a subdirectory-safe command string for Claude Code settings.json."""
+    """Resolve a hook command that actually runs on this machine, portable where possible."""
     if (store.workspace_root / "devstatus").is_file():
         return '"$CLAUDE_PROJECT_DIR"/devstatus guard --cc-hook'
     if shutil.which("devstatus"):
         return "devstatus guard --cc-hook"
-    return "python3 -m devstatus.cli guard --cc-hook"
+    # Not installed: run this very checkout's sources. Machine-specific, so `init` warns about it.
+    src_dir = Path(__file__).resolve().parent.parent
+    return f"PYTHONPATH={shlex.quote(str(src_dir))} {shlex.quote(sys.executable)} -m devstatus.cli guard --cc-hook"
+
+
+def _blocking(cmd: str) -> str:
+    """Make a guard hook fail closed: Claude Code only blocks on exit 2, so any other failure becomes 2."""
+    return (
+        f"{cmd}; rc=$?; [ $rc -eq 0 ] || [ $rc -eq 2 ] || "
+        "{ echo \"DevStatus guard could not run (exit $rc); install devstatus or re-run devstatus init.\" >&2; exit 2; }; "
+        "exit $rc"
+    )
+
+
+def check_hook_command(store: ProjectStore, cmd: str) -> None:
+    """Prove the hook command really enforces: a probe edit of `.devstatus/config.json` must be blocked (exit 2).
+
+    Checking only that the command starts is not enough: a command that runs but does nothing exits 0,
+    which Claude Code treats as "allow".
+    """
+    env = dict(os.environ, CLAUDE_PROJECT_DIR=str(store.workspace_root))
+    probe = json.dumps(
+        {
+            "hook_event_name": "PreToolUse",
+            "cwd": str(store.workspace_root),
+            "tool_name": "Edit",
+            "tool_input": {"file_path": ".devstatus/config.json"},
+        }
+    )
+    try:
+        proc = subprocess.run(
+            ["/bin/sh", "-c", cmd],
+            input=probe,
+            capture_output=True,
+            text=True,
+            cwd=str(store.workspace_root),
+            env=env,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValidationError("HOOK_COMMAND_BROKEN", f"Hook command could not run: {exc}") from exc
+    if proc.returncode != 2 or "FORGED_EVIDENCE_BLOCKED" not in proc.stderr:
+        tail = (proc.stderr or proc.stdout).strip().splitlines()[-1:] or ["no output"]
+        raise ValidationError(
+            "HOOK_COMMAND_BROKEN",
+            f"Hook command `{cmd}` did not block a probe edit of .devstatus/config.json "
+            f"(exit {proc.returncode}: {tail[0]}). Install devstatus (e.g. `pipx install .`) and re-run "
+            "`devstatus init --host cc`.",
+        )
 
 
 def install_claude_code_hooks(store: ProjectStore) -> Path:
@@ -88,16 +140,19 @@ def install_claude_code_hooks(store: ProjectStore) -> Path:
     settings, _ = load_json_file(settings_path) if settings_path.is_file() else ({}, "")
 
     hook_cmd = _claude_hook_command(store)
+    check_hook_command(store, hook_cmd)
     hooks_cfg = settings.setdefault("hooks", {})
     if not isinstance(hooks_cfg, dict):
         hooks_cfg = {}
         settings["hooks"] = hooks_cfg
 
+    # Context hooks stay non-blocking (a failure must not lock the user out of prompting);
+    # guard hooks fail closed so a broken install cannot silently disable the guards.
     desired = {
         "SessionStart": ("", hook_cmd),
         "UserPromptSubmit": ("", hook_cmd),
-        "PreToolUse": ("Edit|Write|MultiEdit|NotebookEdit|Bash", hook_cmd),
-        "Stop": ("", hook_cmd),
+        "PreToolUse": ("Edit|Write|MultiEdit|NotebookEdit|Bash", _blocking(hook_cmd)),
+        "Stop": ("", _blocking(hook_cmd)),
     }
 
     for event_name, (matcher, cmd) in desired.items():

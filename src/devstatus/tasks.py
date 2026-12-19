@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from .atomic import (
     atomic_write_json,
@@ -115,6 +115,14 @@ def set_task_control(
     with file_lock(_task_lock(store, task_id), exclusive=True):
         task = load_task(store, task_id)
         if state == "CLOSED" and not force:
+            unmet = unmet_dependencies(store, task)
+            if unmet:
+                names = ", ".join(f"{u['task_id']} ({u['state']})" for u in unmet)
+                raise BlockedError(
+                    "CLOSE_DEPENDENCIES_UNMET",
+                    f"Cannot close '{task_id}': dependencies are not done: {names}.",
+                    details={"dependencies": unmet},
+                )
             snap = capture_workspace(
                 store,
                 scope_rules=task.scope or None,
@@ -128,6 +136,9 @@ def set_task_control(
                     f"Cannot close '{task_id}': required specifications are missing or drifted.",
                     details={"spec_issues": spec_view["issues"]},
                 )
+            if not task.verify_cmd and ver.verdict == "MISSING":
+                # Allowed, but the record must not read as if the work was verified.
+                reason = reason.strip() + " [closed without verification]"
             if (task.verify_cmd or ver.verdict != "MISSING") and ver.status != "VALID_PASS":
                 raise BlockedError(
                     "CLOSE_VERIFICATION_REQUIRED",
@@ -151,15 +162,33 @@ def set_task_control(
     return updated
 
 
-def unmet_dependencies(store: ProjectStore, task: TaskRecord) -> List[Dict[str, str]]:
+def unmet_dependencies(
+    store: ProjectStore,
+    task: TaskRecord,
+    _seen: Optional[Set[str]] = None,
+) -> List[Dict[str, str]]:
+    """Direct and indirect dependencies that are not done.
+
+    A dependency counts as done only if it is CLOSED and everything it depends on is done too, so reopening
+    an upstream task blocks every task downstream of it, not just its direct dependents.
+    """
+    seen = set(_seen or ()) | {task.id}
     unmet: List[Dict[str, str]] = []
     for dep_id in task.depends_on:
+        if dep_id in seen:
+            unmet.append({"task_id": dep_id, "state": "CYCLE"})
+            continue
         if not store.task_file(dep_id).is_file():
             unmet.append({"task_id": dep_id, "state": "MISSING"})
             continue
         dep = load_task(store, dep_id)
         if dep.control.state != "CLOSED":
             unmet.append({"task_id": dep_id, "state": dep.control.state})
+            continue
+        upstream = unmet_dependencies(store, dep, seen)
+        if upstream:
+            causes = ", ".join(u["task_id"] for u in upstream)
+            unmet.append({"task_id": dep_id, "state": "UPSTREAM_REOPENED", "via": causes})
     return unmet
 
 
@@ -316,6 +345,7 @@ def list_tasks(store: ProjectStore) -> List[Dict[str, Any]]:
             except Exception:
                 verdict = "CORRUPTED"
         claim = claims.get(tid)
+        unmet = unmet_dependencies(store, task)
         rows.append(
             {
                 "id": tid,
@@ -325,6 +355,9 @@ def list_tasks(store: ProjectStore) -> List[Dict[str, Any]]:
                 "scope": list(task.scope),
                 "depends_on": list(task.depends_on),
                 "last_receipt_verdict": verdict,
+                "unmet_dependencies": unmet,
+                # A closed task whose upstream reopened keeps its state but its result needs re-checking.
+                "needs_recheck": task.control.state == "CLOSED" and bool(unmet),
                 "claim": claim.to_dict() if claim else None,
             }
         )

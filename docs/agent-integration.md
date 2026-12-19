@@ -21,6 +21,8 @@ DevStatus uses an **Inversion-of-Control (IoC)** design tailored for prompt-cach
   - The agent attempts to directly edit `receipt.json` or `decisions.jsonl`
 - **`Stop`**: Runs `devstatus guard --cc-hook` -> blocks premature turn completion with exit code **`2`** if verification is `STALE` or `FAILED`, instructing Claude to run `devstatus verify` first.
 
+`init` runs the hook command once and refuses to install one that cannot start. The `PreToolUse` and `Stop` hooks fail closed: if DevStatus cannot run (not installed after a fresh clone, broken config), the hook exits `2` with a message instead of silently allowing the action. `SessionStart` and `UserPromptSubmit` stay non-blocking.
+
 It also adds `Edit(/.devstatus/**)` and `Edit(/.git/devstatus/**)` to `permissions.deny` (a leading `/` is relative to the session's root directory, so start Claude Code at the repository root) and sets `env.DEVSTATUS_AGENT=1` so owner-only controls are refused. If you enable Claude Code's Bash sandbox, Edit deny rules also restrict sandboxed writes, which blocks `devstatus` itself from writing receipts; let `devstatus` run outside the sandbox.
 
 ## OpenAI Codex & Multi-Worktree Orchestration

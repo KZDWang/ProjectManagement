@@ -262,10 +262,28 @@ def record_spec_decision(
         purpose_entries = [e for e in chain if e.get("purpose") == purpose]
         adopted_entries = [e for e in purpose_entries if e.get("kind") == "ADOPT"]
 
+        used_versions = {str(e.get("version")) for e in purpose_entries}
         if version is None:
-            version = f"v{len(purpose_entries) + 1}"
+            n = len(purpose_entries) + 1
+            while f"v{n}" in used_versions:
+                n += 1
+            version = f"v{n}"
         else:
             validate_id(version, "version")
+
+        # A version number names one exact content forever: never rewrite an archived version file.
+        same_version = [e for e in purpose_entries if str(e.get("version")) == version]
+        if same_version:
+            if any(e.get("content_sha256") != content_sha for e in same_version):
+                raise ValidationError(
+                    "SPEC_VERSION_EXISTS",
+                    f"'{purpose}' version '{version}' already exists with different content. "
+                    "Use a new --version (or omit it to get the next free one).",
+                    details={"existing": [e["id"] for e in same_version]},
+                )
+            repeat = [e for e in same_version if e.get("kind") == kind or e.get("kind") == "ADOPT"]
+            if repeat:
+                return {**repeat[-1], "write": "ALREADY_RECORDED", "markdown_issues": md_issues}
 
         supersedes = adopted_entries[-1]["id"] if (kind == "ADOPT" and adopted_entries) else None
 

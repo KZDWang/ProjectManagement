@@ -29,10 +29,10 @@ With `--json`, a failing command prints one error document: `{"ok": false, "erro
 | `devstatus task release [TASK_ID] [--force]` | Release worktree claim. |
 | `devstatus task pause [TASK_ID] -r <REASON> [--by NAME]` | Pause task; blocks further writes via `guard`. |
 | `devstatus task resume [TASK_ID] [-r REASON]` | Lift pause and return task to `ACTIVE`. |
-| `devstatus task close [TASK_ID] [-r REASON] [--force]` | Close task (requires `VALID_PASS` receipt unless `--force`). |
+| `devstatus task close [TASK_ID] [-r REASON] [--force]` | Close task. Refused while any direct or indirect dependency is not done (e.g. an upstream task was reopened). Requires a `VALID_PASS` receipt when a verify command is set; tasks with no verification close with `[closed without verification]` in the reason. `--force` overrides (owner only). |
 | `devstatus task reopen [TASK_ID] [-r REASON]` | Reopen a closed task. |
 | `devstatus spec adopt [-t TASK_ID] <FILE> [--purpose NAME] [--version VER] [--no-copy]` | Validate Markdown links/anchors and formally adopt specification version. |
-| `devstatus spec draft [-t TASK_ID] <FILE> [--purpose NAME] [--version VER]` | Record a draft specification without overriding adopted versions. |
+| `devstatus spec draft [-t TASK_ID] <FILE> [--purpose NAME] [--version VER]` | Record a draft specification without overriding adopted versions. A version number always names one content: re-using it with different content is refused (`SPEC_VERSION_EXISTS`). |
 | `devstatus spec show [TASK_ID] [--as-of TS] [--known-at TS]` | Inspect spec adoption chain with optional bi-temporal cutoffs. |
 | `devstatus log [-t TASK_ID] [MSG] [--failed TXT] [--choice TXT] [--decision TXT] [--limit ACTION] [--next TXT] [--path FILE ...]` | Append notes, failed attempts, or working choices as a new `journal/<event_id>.json`. Failed attempts record the in-scope files being worked on (uncommitted changes, else the last commit) for recall in other tasks. |
 | `devstatus verify [-t TASK_ID] [--timeout SEC] [-- CMD ...]` | Run test command with before/after file hashing and write `receipt.json`. |
@@ -42,5 +42,5 @@ With `--json`, a failing command prints one error document: `{"ok": false, "erro
 | `devstatus search <QUERY> [-t TASK_ID] [--limit N]` | Sub-millisecond SQLite FTS5 search across failed attempts and decisions. |
 | `devstatus diff [TASK_ID] [--stat]` | Show in-scope changes made since the last passing `verify`. |
 | `devstatus rewind [TASK_ID] [--yes]` | Restore in-scope files to the last passing `verify` (dry run without `--yes`; backs up the current state first). |
-| `devstatus ci [TASK_ID ...] [--no-run] [--all] [--allow-unpinned]` | CI gate: each committed receipt must match the checkout and its command must pass again. Tasks without `--verify-cmd` fail unless `--allow-unpinned`. Exits `2` otherwise. |
+| `devstatus ci [TASK_ID ...] [--no-run] [--all] [--allow-unpinned]` | CI gate: the receipt of each open task (each task with `--all`) must match the checkout and its command must pass again. Use `--all` for release checks. Tasks without `--verify-cmd` fail unless `--allow-unpinned`. Exits `2` otherwise. |
 | `devstatus history [TASK_ID] [--as-of TS] [--known-at TS]` | Inspect ordered journal events and bi-temporal projections. |

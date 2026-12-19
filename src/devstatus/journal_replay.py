@@ -151,16 +151,20 @@ def _apply_event_to_acc(
                 "kind": kind,
                 "object": obj,
                 "action": item.get("action", "all"),
+                "text": item["text"],
                 "effective_at": eff_str,
             }
         return
 
     slot = f"{obj}:{item['action']}" if (kind == "LIMIT" and "action" in item) else obj
 
-    if kind == "CHOOSE":
-        acc["choices"][slot] = ev_id
-    elif kind == "DECIDE":
-        acc["decisions"][slot] = ev_id
+    if kind in ("CHOOSE", "DECIDE"):
+        group = acc["choices" if kind == "CHOOSE" else "decisions"]
+        current = acc["rows"].get(group.get(slot, ""))
+        # The current value is the one that took effect LAST, not the one recorded last: back-filling an
+        # earlier decision must not displace a newer one. Ties go to the later record.
+        if current is None or parse_timestamp(current["effective_at"]) <= eff_key:
+            group[slot] = ev_id
     elif kind == "LIMIT":
         prior_lim_id = acc["limits"].get(slot)
         if prior_lim_id and prior_lim_id in acc["rows"]:
@@ -265,6 +269,31 @@ def _apply_event_to_acc(
     acc["order"].append(ev_id)
 
 
+def _dedupe_failures(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Collapse failures with the same object, text, and files into one reminder carrying a repeat count.
+
+    History keeps every record; this only stops the same lesson from filling the brief ten times.
+    """
+    merged: Dict[Tuple[str, str, Tuple[str, ...]], Dict[str, Any]] = {}
+    for r in rows:
+        key = (r["object"], r["text"].strip().casefold(), tuple(r.get("paths", [])))
+        prev = merged.pop(key, None)
+        merged[key] = {
+            "id": r["id"],
+            "kind": r["kind"],
+            "object": r["object"],
+            "outcome": r.get("outcome"),
+            "text": r["text"],
+            "evidence": r.get("evidence"),
+            "paths": r.get("paths", []),
+            "applicability": r["applicability"],
+            "at": r["at"],
+            "count": (prev["count"] if prev else 0) + 1,
+            "ids": (prev["ids"] if prev else []) + [r["id"]],
+        }
+    return list(merged.values())
+
+
 def _finalize_view(
     acc: Dict[str, Any],
     all_events: List[Dict[str, Any]],
@@ -357,20 +386,7 @@ def _finalize_view(
         "attempts": copy.deepcopy(acc["attempts"]),
         "pending": pending,
         "scheduled": copy.deepcopy(acc["scheduled"]),
-        "failed_attempts": [
-            {
-                "id": r["id"],
-                "kind": r["kind"],
-                "object": r["object"],
-                "outcome": r.get("outcome"),
-                "text": r["text"],
-                "evidence": r.get("evidence"),
-                "paths": r.get("paths", []),
-                "applicability": r["applicability"],
-                "at": r["at"],
-            }
-            for r in failed_attempts[-10:]
-        ],
+        "failed_attempts": _dedupe_failures(failed_attempts)[-10:],
         "latest_next_step": latest_next,
         "conflicts": list(acc.get("conflicts", [])),
         "history": history,

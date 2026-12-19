@@ -97,19 +97,50 @@ def related_failures(store: ProjectStore, task: TaskRecord, *, limit: int = RELA
     return hits[:limit]
 
 
+def _over_budget_packet(packet: Dict[str, Any], events: List[Dict[str, Any]], budget: int) -> Dict[str, Any]:
+    """Compact packet for tasks whose control notes alone exceed the budget: still says why it stopped and where to look."""
+    tid = packet["task"]["id"]
+    recheck = [f"devstatus handoff {tid} --unbounded", f"devstatus history {tid}"]
+    summary = packet.get("journal_summary", {})
+    core: Dict[str, Any] = {
+        k: packet[k]
+        for k in ("schema", "project", "worktree", "branch", "control", "claim", "verification", "adopted_specs", "draft_specs")
+        if k in packet
+    }
+    core["task"] = {k: v for k, v in packet["task"].items() if k != "description"}
+    core["status"] = "REVIEW_REQUIRED"
+    core["can_continue"] = False
+    core["execution"] = "NOT_GRANTED"
+    core["allowed_actions"] = ["read"]
+    core["blockers"] = list(packet.get("blockers", [])) + [
+        {"code": "CONTEXT_OVER_BUDGET", "reason": f"Task notes exceed the {budget // 1024} KiB handoff budget.", "recheck": recheck}
+    ]
+    core["journal_summary"] = {
+        "count": summary.get("count"),
+        "head": summary.get("head"),
+        "cursor": summary.get("cursor"),
+        "pending": summary.get("pending", []),
+        "failed_attempts": [],
+        "conflicts": summary.get("conflicts", []),
+    }
+    core["working_notes"] = {"choices": {}, "decisions": {}, "limits": {}}
+    core["upcoming"] = []
+    core["related_failures"] = []
+    core["events"] = []
+    core["context_budget"] = {"max_bytes": budget, "dropped_events": len(events), "abbreviated_events": 0}
+    core["next_step"] = (
+        "STOP — task notes are too large for a handoff, so continuing is not granted. "
+        f"Review them with `{recheck[0]}` or `{recheck[1]}`."
+    )
+    return core
+
+
 def _bound_handoff_events(packet: Dict[str, Any], budget: int = HANDOFF_BUDGET_BYTES) -> Dict[str, Any]:
     events = list(packet.pop("events", []))
     packet["events"] = []
     remaining = budget - (_wire_len(packet) + 512)
     if remaining < 0:
-        return {
-            "schema": HANDOFF_SCHEMA,
-            "status": "REVIEW_REQUIRED",
-            "task": {"id": packet["task"]["id"], "state": packet["control"]["state"]},
-            "can_continue": False,
-            "execution": "NOT_GRANTED",
-            "next_step": "Control metadata exceeds 32 KiB budget; run `devstatus history` to inspect.",
-        }
+        return _over_budget_packet(packet, events, budget)
 
     priority_ids = set(packet["journal_summary"]["pending"])
     for group in ("limits", "decisions", "choices"):
@@ -222,10 +253,17 @@ def _derive_next_step(
             latest_journal_next
             or f"Verification is {verification.verdict}/{verification.applicability}. Run `devstatus verify -t {task.id} -- {cmd_hint}`.",
         )
+    if verification.verdict == "MISSING":
+        return (
+            ["read", "edit_in_scope", "verify", "log", "close"],
+            latest_journal_next
+            or "No verification is configured and nothing has been tested. Add one with `devstatus verify -- <cmd>` "
+            "or close without verification.",
+        )
     return (
         ["read", "edit_in_scope", "verify", "log", "close"],
         latest_journal_next
-        or "Evidence and verification match current inputs. Ready for next edit or `devstatus task close`.",
+        or "Verification passed and matches current inputs. Ready for next edit or `devstatus task close`.",
     )
 
 
@@ -250,6 +288,8 @@ def assemble_handoff(store: ProjectStore, task_id: str, *, bounded: bool = True)
         blockers.append({"code": "TASK_PAUSED", "reason": task.control.reason, "by": task.control.by})
     elif task.control.state == "CLOSED":
         blockers.append({"code": "TASK_CLOSED", "reason": task.control.reason})
+        if unmet_deps:
+            blockers.append({"code": "UPSTREAM_REOPENED_RECHECK", "dependencies": unmet_deps})
     if claim is not None and claim.worktree != store.worktree_id:
         blockers.append({"code": "CLAIMED_BY_OTHER_WORKTREE", "worktree": claim.worktree, "owner": claim.owner})
     if unmet_deps:
@@ -344,6 +384,13 @@ def assemble_handoff(store: ProjectStore, task_id: str, *, bounded: bool = True)
             {k: r[k] for k in ("task_id", "id", "text", "matched_paths", "at") if k in r}
             for r in related_failures(store, task)
         ],
+        "upcoming": sorted(
+            (
+                {k: v for k, v in item.items() if k in ("id", "kind", "object", "action", "text", "effective_at")}
+                for item in j_state.get("scheduled", {}).values()
+            ),
+            key=lambda u: str(u.get("effective_at")),
+        ),
         "next_step": next_step,
         "events": j_state["history"],
     }
@@ -357,9 +404,9 @@ def assemble_handoff(store: ProjectStore, task_id: str, *, bounded: bool = True)
 
 def render_brief(packet: Dict[str, Any], *, max_chars: int = BRIEF_MAX_CHARS) -> str:
     """Render a <=1,500-char (~400-token) prompt-cache-friendly factual capsule for SessionStart."""
-    task = packet["task"]
-    ctrl = packet["control"]
-    ver = packet["verification"]
+    task = packet.get("task") or {}
+    ctrl = packet.get("control") or {"state": task.get("state", "UNKNOWN"), "by": "?", "reason": ""}
+    ver = packet.get("verification") or {"verdict": "UNKNOWN", "applicability": None, "stale_reasons": []}
     lines: List[str] = []
 
     branch_part = f" | Branch: {packet['branch']}" if packet.get("branch") else ""
@@ -390,7 +437,11 @@ def render_brief(packet: Dict[str, Any], *, max_chars: int = BRIEF_MAX_CHARS) ->
         lines.append("Specs: " + "; ".join(parts))
 
     if ver["verdict"] == "MISSING":
-        v_line = "Verification: MISSING (no receipt recorded)"
+        v_line = (
+            "Verification: NOT RUN (verify_cmd set, no receipt yet)"
+            if task.get("verify_cmd")
+            else "Verification: NOT CONFIGURED (no verify_cmd, nothing tested)"
+        )
     else:
         v_line = f"Verification: {ver['verdict']} / {ver['applicability']} (`{ver.get('command')}`)"
         if ver["stale_reasons"]:
@@ -404,12 +455,27 @@ def render_brief(packet: Dict[str, Any], *, max_chars: int = BRIEF_MAX_CHARS) ->
         lim_str = "; ".join(f"{slot}: {info['text']}" for slot, info in sorted(limits.items()))
         lines.append("Active limits: " + safe_display(lim_str))
 
-    if packet["blockers"]:
-        lines.append("Blockers: " + ", ".join(b["code"] for b in packet["blockers"]))
+    upcoming = packet.get("upcoming") or []
+    if upcoming:
+        up_str = "; ".join(
+            f"{u.get('kind')} {u.get('action', '')} from {u.get('effective_at')}: {safe_display(str(u.get('text', ''))[:100])}"
+            for u in upcoming[:3]
+        )
+        lines.append("Upcoming (not yet in effect): " + up_str)
 
-    failed = packet.get("journal_summary", {}).get("failed_attempts") or []
+    blockers = packet.get("blockers") or []
+    if blockers:
+        lines.append("Blockers: " + ", ".join(b["code"] for b in blockers))
+        for b in blockers:
+            if b.get("recheck"):
+                lines.append("Review with: " + " | ".join(b["recheck"]))
+
+    failed = (packet.get("journal_summary") or {}).get("failed_attempts") or []
     if failed:
-        avoid = " | ".join(f"[{f['id']}] {safe_display(f['text'][:140])}" for f in failed[-2:])
+        avoid = " | ".join(
+            f"[{f['id']}] {safe_display(f['text'][:140])}" + (f" (x{f['count']})" if f.get("count", 1) > 1 else "")
+            for f in failed[-2:]
+        )
         lines.append(f"Prior failed attempts (do not repeat): {avoid}")
 
     related = packet.get("related_failures") or []
@@ -424,7 +490,7 @@ def render_brief(packet: Dict[str, Any], *, max_chars: int = BRIEF_MAX_CHARS) ->
             + ", ".join(f"{c['id']} ({c['code']})" for c in conflicts[:3])
         )
 
-    lines.append("Next step: " + safe_display(packet["next_step"]))
+    lines.append("Next step: " + safe_display(str(packet.get("next_step", ""))))
 
     out = "\n".join(lines)
     if len(out) > max_chars:

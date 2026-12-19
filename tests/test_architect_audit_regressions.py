@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from helpers import git_init_sample
+from helpers import ROOT, git_init_sample
 from devstatus import EXIT_BLOCKED, EXIT_OK
 from devstatus.cache import StateCache
 from devstatus.cli import entrypoint, run_cli
@@ -215,8 +215,15 @@ class ArchitectAuditRegressionTests(unittest.TestCase):
 
     def test_p1_4_cc_hook_works_from_subdirectory_with_relative_path(self) -> None:
         create_task(self.store, "SUB-1", "Subdir edit", scope=["src/core/**"])
-        # Copy local launcher so _claude_hook_command uses "$CLAUDE_PROJECT_DIR"/devstatus
-        (self.repo / "devstatus").write_text("#!/usr/bin/env python3\n")
+        # Vendored local launcher so _claude_hook_command uses "$CLAUDE_PROJECT_DIR"/devstatus.
+        # `init` now runs the hook command once, so the launcher must really start.
+        launcher = self.repo / "devstatus"
+        launcher.write_text(
+            "#!/usr/bin/env python3\nimport sys\n"
+            f"sys.path.insert(0, {str(ROOT / 'src')!r})\n"
+            "from devstatus.cli import entrypoint\nentrypoint()\n"
+        )
+        launcher.chmod(0o755)
         run_cli(["-C", str(self.repo), "init", "--host", "cc"])
         settings = json.loads((self.repo / ".claude/settings.json").read_text())
         cmd_str = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]

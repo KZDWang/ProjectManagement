@@ -126,7 +126,16 @@ def cmd_task(args: argparse.Namespace, cwd: Path) -> int:
             for r in rows:
                 c = r["claim"]
                 claim_tag = f" [claimed: {c['owner']}@{Path(c['worktree']).name}]" if c else ""
-                print(f"{r['id']:<12} {r['state']:<8} verify={r['last_receipt_verdict']:<8} {safe_display(r['title'])}{claim_tag}")
+                if r["needs_recheck"]:
+                    wait_tag = " [upstream reopened: re-check]"
+                elif r["unmet_dependencies"]:
+                    wait_tag = " [waiting on: " + ", ".join(u["task_id"] for u in r["unmet_dependencies"]) + "]"
+                else:
+                    wait_tag = ""
+                print(
+                    f"{r['id']:<12} {r['state']:<8} last-verify={r['last_receipt_verdict']:<8} "
+                    f"{safe_display(r['title'])}{claim_tag}{wait_tag}"
+                )
         return EXIT_OK
 
     tid = infer_task_id(store, getattr(args, "task_id", None))

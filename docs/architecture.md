@@ -46,5 +46,6 @@ DevStatus separates **Git-committed team contracts** from **worktree-shared loca
    - Owner controls (`LIMIT`, `WITHDRAW`, `REVOKE`) that were not written on this machine count only when the file is committed at `HEAD` unchanged, so a file dropped into the checkout cannot lift a limit.
    - `CHOOSE`/`DECIDE` recorded on another branch (for example a deleted spike) stay local and are not applied; failed attempts, notes, checks, and limits apply everywhere.
    - `REVOKE` replaces the target's stored copies with a redacted stub. Text that was already pushed stays in Git history.
-5. **Clock skew cannot future-date local events**: ordering uses a hybrid logical clock (`hlc`), while `at` and default effective times stay on the writer's own wall clock.
-6. **Snapshots never touch user state**: last-green trees are built from a copy of the index; `rewind` changes only in-scope working-tree files and pins the pre-rewind state to `refs/devstatus/backup/<task>` first.
+5. **Effective time decides the current value**: for a working choice or decision, the value that took effect last is current; back-filling an earlier one changes only historical (`--as-of`) answers. Dependencies count as done only when the whole upstream chain is closed, so reopening a task blocks writes and closing everywhere downstream.
+6. **Clock skew cannot future-date local events**: ordering uses a hybrid logical clock (`hlc`), while `at` and default effective times stay on the writer's own wall clock.
+7. **Snapshots never touch user state**: last-green trees are built from a copy of the index; `rewind` changes only in-scope working-tree files and pins the pre-rewind state to `refs/devstatus/backup/<task>` first.

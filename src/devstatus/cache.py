@@ -92,6 +92,7 @@ class StateCache:
 
     def _open_or_reset(self) -> sqlite3.Connection:
         for attempt in range(2):
+            conn: Optional[sqlite3.Connection] = None
             try:
                 conn = sqlite3.connect(str(self.db_path), timeout=15.0)
                 conn.execute("PRAGMA busy_timeout=15000;")
@@ -100,6 +101,8 @@ class StateCache:
                 conn.executescript(_SCHEMA_SQL)
                 return conn
             except sqlite3.DatabaseError as exc:
+                if conn is not None:
+                    conn.close()
                 if attempt == 0 and _is_corruption_error(exc):
                     for suffix in ("", "-wal", "-shm"):
                         try:
