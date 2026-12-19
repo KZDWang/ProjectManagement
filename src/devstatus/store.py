@@ -6,11 +6,12 @@ from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from .atomic import atomic_write_bytes, atomic_write_json, load_json_file, validate_id
+from .atomic import atomic_write_bytes, atomic_write_json, file_lock, load_json_file, parse_timestamp, validate_id
 from .errors import ValidationError
 from .git_ops import GitInfo, discover_git_info
 
 CONFIG_SCHEMA = "devstatus-config/2"
+CONTROLS_SCHEMA = "devstatus-controls/2"
 _BRANCH_TASK_RE = re.compile(r"(?:^|/)(?P<id>[A-Za-z]{1,12}-\d+|[Tt]\d+)(?:[-_/]|$)")
 
 
@@ -84,6 +85,15 @@ class ProjectStore:
         return self.runtime_dir / "claims.lock"
 
     @property
+    def controls_file(self) -> Path:
+        """Worktree-shared live control overlay so `task pause` stops agents across all local worktrees in 0ms."""
+        return self.runtime_dir / "controls.json"
+
+    @property
+    def controls_lock(self) -> Path:
+        return self.runtime_dir / "controls.lock"
+
+    @property
     def cache_db(self) -> Path:
         return self.runtime_dir / "state.sqlite"
 
@@ -96,6 +106,49 @@ class ProjectStore:
             for child in tasks_root.iterdir()
             if child.is_dir() and (child / "task.json").is_file()
         )
+
+
+def read_shared_controls(store: ProjectStore) -> Dict[str, Dict[str, Any]]:
+    if not store.controls_file.is_file():
+        return {}
+    try:
+        doc, _ = load_json_file(store.controls_file)
+        controls = doc.get("controls", {})
+        return controls if isinstance(controls, dict) else {}
+    except Exception:
+        return {}
+
+
+def write_shared_control(store: ProjectStore, task_id: str, control: Dict[str, Any]) -> None:
+    """Persist live control transition in <git-common-dir>/devstatus/controls.json under lock."""
+    with file_lock(store.controls_lock, exclusive=True):
+        controls = read_shared_controls(store)
+        controls[task_id] = dict(control)
+        atomic_write_json(
+            store.controls_file,
+            {"schema": CONTROLS_SCHEMA, "controls": controls},
+            pretty=True,
+            mode=0o600,
+        )
+
+
+def resolve_effective_control(
+    store: ProjectStore,
+    task_id: str,
+    file_control: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Merge worktree-local task.json control with shared runtime controls.json (newest updated_at wins)."""
+    shared = read_shared_controls(store).get(task_id)
+    if not isinstance(shared, dict) or "state" not in shared or "updated_at" not in shared:
+        return file_control
+    try:
+        file_ts = parse_timestamp(str(file_control.get("updated_at", "")))
+        shared_ts = parse_timestamp(str(shared["updated_at"]))
+        if shared_ts >= file_ts:
+            return dict(shared)
+    except Exception:
+        pass
+    return file_control
 
 
 def _find_contract_root(start_dir: Path) -> Optional[Path]:
@@ -137,8 +190,13 @@ def _validate_config(cfg: Dict[str, Any], workspace_root: Path) -> Dict[str, Any
 
 
 def _resolve_runtime_dir(workspace_root: Path, git_info: Optional[GitInfo]) -> Path:
-    if git_info is not None and git_info.toplevel == workspace_root:
-        return git_info.common_dir / "devstatus"
+    # Share <git-common-dir>/devstatus whenever workspace_root lives inside a Git repository/worktree
+    if git_info is not None:
+        if workspace_root == git_info.toplevel:
+            return git_info.common_dir / "devstatus"
+        if git_info.toplevel in workspace_root.parents:
+            rel_sub = workspace_root.relative_to(git_info.toplevel).as_posix().replace("/", "__")
+            return git_info.common_dir / "devstatus" / "subprojects" / rel_sub
     return workspace_root / ".devstatus" / "local"
 
 
@@ -268,7 +326,6 @@ def infer_task_id(store: ProjectStore, explicit_task: Optional[str] = None) -> s
     branch = store.current_branch
     if branch:
         lower_map = {t.lower(): t for t in known}
-        # Direct substring match of known task IDs on token boundaries
         matches = [
             tid
             for tid in known
@@ -280,7 +337,7 @@ def infer_task_id(store: ProjectStore, explicit_task: Optional[str] = None) -> s
         if m and m.group("id").lower() in lower_map:
             return lower_map[m.group("id").lower()]
 
-    # 3. Sole non-closed task in the project
+    # 3. Sole non-closed task in the project (incorporating cross-worktree live controls!)
     if len(known) == 1:
         return next(iter(known))
 
@@ -288,7 +345,8 @@ def infer_task_id(store: ProjectStore, explicit_task: Optional[str] = None) -> s
     for tid in sorted(known):
         try:
             t_doc, _ = load_json_file(store.task_file(tid))
-            if t_doc.get("control", {}).get("state") != "CLOSED":
+            eff_ctrl = resolve_effective_control(store, tid, t_doc.get("control", {}))
+            if eff_ctrl.get("state") != "CLOSED":
                 active_ids.append(tid)
         except Exception:
             continue

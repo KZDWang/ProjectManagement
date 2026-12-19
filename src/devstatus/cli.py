@@ -48,13 +48,16 @@ def _resolve_optional_task(store: ProjectStore, explicit: Optional[str]) -> Opti
 def _handle_cc_hook(store_dir: Path, as_json: bool) -> int:
     """Native Claude Code lifecycle hook handler (SessionStart, PreToolUse, Stop) reading JSON from stdin."""
     raw = sys.stdin.read().strip()
-    payload: Dict[str, Any] = loads_strict(raw) if raw else {}
+    try:
+        payload: Dict[str, Any] = loads_strict(raw) if raw else {}
+    except DevStatusError:
+        return EXIT_OK
     event_name = str(payload.get("hook_event_name") or "")
+    hook_cwd = Path(str(payload["cwd"])).resolve() if isinstance(payload.get("cwd"), str) else store_dir
 
     try:
-        store = open_store(store_dir)
+        store = open_store(hook_cwd)
     except ValidationError:
-        # Uninitialized workspace: never disrupt host editor
         return EXIT_OK
 
     task_id = _resolve_optional_task(store, None)
@@ -69,16 +72,15 @@ def _handle_cc_hook(store_dir: Path, as_json: bool) -> int:
     if event_name == "PreToolUse":
         tool_name = str(payload.get("tool_name") or "")
         tool_input = payload.get("tool_input") or {}
-        if tool_name in ("Edit", "Write", "MultiEdit"):
-            file_path = tool_input.get("file_path") or tool_input.get("path")
+        if tool_name in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+            file_path = tool_input.get("file_path") or tool_input.get("notebook_path") or tool_input.get("path")
             if isinstance(file_path, str) and file_path.strip():
-                res = check_write_guard(store, task_id, file_path)
+                res = check_write_guard(store, task_id, file_path, base_dir=hook_cwd)
                 if as_json:
                     _print_json(res, compact=True)
         return EXIT_OK
 
     if event_name == "Stop":
-        # Avoid infinite loop if Claude Code informs us stop_hook_active is already True
         if payload.get("stop_hook_active") is True:
             return EXIT_OK
         res = check_stop_guard(store, task_id)
@@ -470,11 +472,23 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
 
     # 4. log
     if args.subcommand == "log":
-        tid = infer_task_id(store, args.task_id)
+        explicit_tid = args.task_id
+        msg_arg = args.message
+        known_tasks = set(store.list_task_ids())
+        if (
+            explicit_tid is None
+            and msg_arg
+            and (args.failed or args.choice or args.decision)
+            and msg_arg in known_tasks
+        ):
+            explicit_tid = msg_arg
+            msg_arg = None
+
+        tid = infer_task_id(store, explicit_tid)
         load_task(store, tid)  # verify task exists
 
         kind = args.kind.upper() if args.kind else "NOTE"
-        text = args.message or ""
+        text = msg_arg or ""
         outcome = args.outcome
         action = None
 
@@ -523,8 +537,27 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
 
     # 5. verify
     if args.subcommand == "verify":
-        tid = infer_task_id(store, args.task_id)
-        report = run_verification(store, tid, args.cmd, timeout_seconds=args.timeout)
+        raw_cmd = list(args.cmd or [])
+        explicit_tid = args.task_id
+        if "--" in raw_cmd:
+            sep = raw_cmd.index("--")
+            prefix_args = raw_cmd[:sep]
+            if len(prefix_args) > 1 or (prefix_args and explicit_tid is not None):
+                raise ValidationError(
+                    "INVALID_VERIFY_ARGS",
+                    "Usage: `devstatus verify [TASK_ID] -- <cmd...>` or `devstatus verify -t <TASK_ID> -- <cmd...>`.",
+                )
+            if prefix_args:
+                explicit_tid = prefix_args[0]
+            exec_cmd = raw_cmd[sep + 1 :]
+        elif len(raw_cmd) == 1 and explicit_tid is None and raw_cmd[0] in set(store.list_task_ids()):
+            explicit_tid = raw_cmd[0]
+            exec_cmd = []
+        else:
+            exec_cmd = raw_cmd
+
+        tid = infer_task_id(store, explicit_tid)
+        report = run_verification(store, tid, exec_cmd, timeout_seconds=args.timeout)
         if args.json:
             _print_json(report)
         else:
@@ -583,7 +616,7 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
         tid = _resolve_optional_task(store, args.task_id) if args.task_id is None else infer_task_id(store, args.task_id)
         result: Dict[str, Any] = {"allowed": True, "task_id": tid}
         if args.write:
-            result = check_write_guard(store, tid, args.write)
+            result = check_write_guard(store, tid, args.write, base_dir=cwd)
         if args.stop:
             result = check_stop_guard(store, tid)
         if not args.write and not args.stop and tid is not None:
@@ -639,12 +672,14 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
 
 
 def entrypoint(argv: Optional[Sequence[str]] = None) -> None:
-    as_json = "--json" in (argv if argv is not None else sys.argv[1:])
+    raw_argv = list(argv if argv is not None else sys.argv[1:])
+    as_json = "--json" in raw_argv
+    is_cc_hook = "--cc-hook" in raw_argv
     try:
-        code = run_cli(argv)
+        code = run_cli(raw_argv)
         raise SystemExit(code)
     except DevStatusError as err:
-        if as_json:
+        if as_json and not is_cc_hook:
             _print_json(err.to_dict())
         else:
             print(f"[DevStatus {err.code}] {err.message}", file=sys.stderr)

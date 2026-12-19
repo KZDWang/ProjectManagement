@@ -116,6 +116,7 @@ def _empty_accumulator() -> Dict[str, Any]:
         "attempts": {},
         "removed": {},
         "scheduled": {},
+        "has_future": False,
         "rows": {},
         "order": [],
         "seen_ids": [],
@@ -148,6 +149,8 @@ def _apply_event_to_acc(
     until_str = item.get("until")
 
     if eff_key > when_key:
+        # Mark accumulator as containing future-effective events so snapshot replay never drops them!
+        acc["has_future"] = True
         if kind in ("LIMIT", "DECIDE"):
             acc["scheduled"][ev_id] = {
                 "id": ev_id,
@@ -165,27 +168,62 @@ def _apply_event_to_acc(
     elif kind == "DECIDE":
         acc["decisions"][slot] = ev_id
     elif kind == "LIMIT":
+        prior_lim_id = acc["limits"].get(slot)
+        if prior_lim_id and prior_lim_id in acc["rows"]:
+            prior_lim = acc["rows"][prior_lim_id]
+            prior_until = prior_lim.get("until")
+            # A permanent or still-active limit cannot be silently replaced by an expiring limit without WITHDRAW
+            if not prior_until or parse_timestamp(prior_until) > eff_key:
+                raise ValidationError(
+                    "ACTIVE_LIMIT_EXISTS",
+                    f"Active limit '{prior_lim_id}' already governs '{slot}'; WITHDRAW it before setting a new limit.",
+                )
         acc["limits"][slot] = ev_id
     elif kind in ("WITHDRAW", "UNDO"):
         ref = item["ref"]
-        if ref not in acc["rows"]:
+        if ref not in acc["rows"] and ref not in acc["scheduled"]:
             raise ValidationError("UNKNOWN_EVENT_REF", f"Cannot {kind.lower()} unknown event '{ref}'.")
+        if ref in acc["scheduled"]:
+            pk = acc["scheduled"][ref]["kind"]
+            if kind == "UNDO":
+                raise ValidationError("WRONG_UNDO_TARGET", "UNDO only applies to CHOOSE events.")
+            del acc["scheduled"][ref]
+            acc["removed"][ref] = ev_id
+        else:
+            target_row = acc["rows"][ref]
+            pk = target_row["kind"]
+            if kind == "UNDO" and pk != "CHOOSE":
+                raise ValidationError("WRONG_UNDO_TARGET", "UNDO only applies to CHOOSE events.")
+            if kind == "WITHDRAW" and pk not in ("DECIDE", "LIMIT"):
+                raise ValidationError("WRONG_WITHDRAW_TARGET", "WITHDRAW only applies to DECIDE or LIMIT events.")
+            group_name = {"CHOOSE": "choices", "DECIDE": "decisions", "LIMIT": "limits"}[pk]
+            t_slot = (
+                f"{target_row['object']}:{target_row['action']}"
+                if (pk == "LIMIT" and "action" in target_row)
+                else target_row["object"]
+            )
+            if acc[group_name].get(t_slot) == ref:
+                del acc[group_name][t_slot]
+            acc["removed"][ref] = ev_id
+    elif kind == "REVOKE":
+        ref = item["ref"]
+        if ref not in acc["rows"]:
+            raise ValidationError("UNKNOWN_EVENT_REF", f"Cannot revoke unknown event '{ref}'.")
         target_row = acc["rows"][ref]
-        pk = target_row["kind"]
-        if kind == "UNDO" and pk != "CHOOSE":
-            raise ValidationError("WRONG_UNDO_TARGET", "UNDO only applies to CHOOSE events.")
-        if kind == "WITHDRAW" and pk not in ("DECIDE", "LIMIT"):
-            raise ValidationError("WRONG_WITHDRAW_TARGET", "WITHDRAW only applies to DECIDE or LIMIT events.")
-        group_name = {"CHOOSE": "choices", "DECIDE": "decisions", "LIMIT": "limits"}[pk]
-        t_slot = f"{target_row['object']}:{target_row['action']}" if (pk == "LIMIT" and "action" in target_row) else target_row["object"]
-        if acc[group_name].get(t_slot) == ref:
-            del acc[group_name][t_slot]
-        acc["scheduled"].pop(ref, None)
-        acc["removed"][ref] = ev_id
+        if target_row["kind"] in ("LIMIT", "WITHDRAW", "REVOKE"):
+            raise ValidationError(
+                "CANNOT_REVOKE_CONTROL",
+                f"REVOKE redacts sensitive work data and cannot lift {target_row['kind']} controls; use WITHDRAW.",
+            )
+        # Release any unresolved START attempt so future STARTs on the same object do not deadlock
+        if ref in acc["attempts"] and acc["attempts"][ref]["result"] is None:
+            acc["attempts"][ref]["result"] = ev_id
+            acc["attempts"][ref]["outcome"] = "REVOKED"
+        if target_row.get("next_step") and acc["latest_next_step"] == target_row.get("next_step"):
+            acc["latest_next_step"] = None
     elif kind == "START":
         action = item.get("action", "work")
-        # Check active limits
-        for lim_slot, lim_id in list(acc["limits"].items()):
+        for _lim_slot, lim_id in list(acc["limits"].items()):
             lim_row = acc["rows"][lim_id]
             if lim_row["object"] in ("task", obj) and lim_row.get("action", "all") in ("all", action):
                 lim_until = lim_row.get("until")
@@ -194,7 +232,6 @@ def _apply_event_to_acc(
                         "ATTEMPT_RESTRICTED",
                         f"Cannot start '{action}' on '{obj}': restricted by active limit '{lim_id}' ({lim_row['text']}).",
                     )
-        # Check unresolved pending attempts on same object
         for pend_id, att in acc["attempts"].items():
             if att["result"] is None and att["object"] == obj:
                 raise BlockedError(
@@ -242,7 +279,6 @@ def _finalize_view(
     when_key: Tuple[Any, str],
     current_workspace_sha256: Optional[str] = None,
 ) -> Dict[str, Any]:
-    # Retroactive REVOKE applies across all time views
     revoked: Set[str] = {
         e["item"]["ref"]
         for e in all_events
@@ -292,7 +328,6 @@ def _finalize_view(
         row["applicability"] = applicability
         history.append(row)
 
-    # Prune expired/revoked slots from active maps
     by_id = {r["id"]: r for r in history}
     for group in (choices, decisions):
         for k, eid in list(group.items()):
@@ -300,7 +335,6 @@ def _finalize_view(
                 del group[k]
     for k, eid in list(limits.items()):
         r = by_id.get(eid, {})
-        # Note: REVOKE cannot lift an owner LIMIT
         if r.get("applicability") == "EXPIRED" or eid in acc["removed"]:
             del limits[k]
 
@@ -316,6 +350,12 @@ def _finalize_view(
         and r["kind"] in ("ATTEMPT", "RESULT", "CHECK")
         and r.get("outcome") in ("FAIL", "FAILED", "BLOCKED", "INTERRUPTED")
     ]
+
+    # Recompute latest_next_step from remaining non-revoked rows
+    latest_next: Optional[str] = None
+    for r in history:
+        if r["applicability"] != "REVOKED" and r.get("next_step"):
+            latest_next = r["next_step"]
 
     return {
         "choices": choices,
@@ -337,7 +377,7 @@ def _finalize_view(
             }
             for r in failed_attempts[-10:]
         ],
-        "latest_next_step": acc["latest_next_step"],
+        "latest_next_step": latest_next,
         "history": history,
     }
 
@@ -447,7 +487,6 @@ class TaskJournal:
         return state, acc
 
     def _compute_cursor(self, head: Optional[str], state: Dict[str, Any]) -> str:
-        # Cursor binds ONLY journal chain identity, NOT workspace code edits!
         stable_projection = {
             "choices": state["choices"],
             "decisions": state["decisions"],
@@ -518,7 +557,6 @@ class TaskJournal:
         with file_lock(self.lock_path, exclusive=True):
             events = self._read_verified_events()
 
-            # Idempotency check if same event ID + identical payload already recorded
             for existing in events:
                 if existing["item"]["id"].casefold() == normalized["id"].casefold():
                     if existing["item"] == normalized and existing["origin"] == origin:
@@ -563,7 +601,6 @@ class TaskJournal:
                 "item": normalized,
             }
 
-            # Dry-run fold on accumulator BEFORE touching disk so invalid transitions never persist
             trial_acc = copy.deepcopy(acc) if acc is not None else _empty_accumulator()
             temp_sha = digest(envelope_to_write)
             trial_env = {**envelope_to_write, "sha256": temp_sha}
@@ -576,7 +613,6 @@ class TaskJournal:
                 trial_acc["rows"][normalized["id"]]["sha256"] = actual_sha
             events.append(committed_env)
 
-            # Update external witness anchor immediately
             atomic_write_json(
                 self.anchor_path,
                 {
@@ -589,7 +625,6 @@ class TaskJournal:
                 mode=0o600,
             )
 
-            # Periodic projection snapshot every SNAPSHOT_INTERVAL events
             if force_snapshot or (next_n % SNAPSHOT_INTERVAL == 0):
                 atomic_write_json(
                     self.snapshot_path,
@@ -597,7 +632,7 @@ class TaskJournal:
                         "task_id": self.task_id,
                         "count": next_n,
                         "head": actual_sha,
-                        "has_scheduled": bool(trial_acc["scheduled"]),
+                        "has_scheduled": bool(trial_acc["scheduled"] or trial_acc.get("has_future")),
                         "accumulator": trial_acc,
                     },
                     pretty=False,

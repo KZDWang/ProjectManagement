@@ -1,50 +1,93 @@
-"""Fast incremental workspace and task-scope fingerprinting + exact stale-file diffing."""
+"""Fast incremental content-addressed workspace and task-scope fingerprinting + exact stale-file diffing."""
 from __future__ import annotations
 
 from dataclasses import dataclass
-import fnmatch
+from functools import lru_cache
 from pathlib import PurePosixPath
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+import re
+from typing import Any, Dict, Iterable, List, Optional, Pattern, Sequence, Tuple
 
 from .atomic import digest
 from .cache import StateCache
 from .errors import RetryableError, ValidationError
-from .git_ops import GIT_BIN, list_repo_files, run_git
+from .git_ops import list_repo_files, run_git
 from .store import ProjectStore
 
 
-def normalize_scope_pattern(pattern: str, default_repo: str = "default") -> Tuple[str, str]:
-    """Parse an optional 'repo_id:glob' or plain 'glob' scope rule."""
+def _strip_leading_dot_slash(pat: str) -> str:
+    norm = pat.strip()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def normalize_scope_pattern(
+    pattern: str,
+    default_repo: str = "default",
+    known_repos: Optional[Iterable[str]] = None,
+) -> Tuple[str, str]:
+    """Parse an optional 'repo_id:glob' or plain 'glob' scope rule without breaking hidden paths."""
     raw = pattern.strip()
     if not raw:
         raise ValidationError("EMPTY_SCOPE_PATTERN", "Scope pattern cannot be empty.")
+    repo_id = default_repo
+    pat = raw
     if ":" in raw:
-        repo_id, _, pat = raw.partition(":")
-        repo_id = repo_id.strip()
-        pat = pat.strip()
-    else:
-        repo_id = default_repo
-        pat = raw
+        cand_repo, _, cand_pat = raw.partition(":")
+        cand_repo_clean = cand_repo.strip()
+        if "/" not in cand_repo_clean and (
+            known_repos is None or cand_repo_clean == "*" or cand_repo_clean in set(known_repos)
+        ):
+            repo_id = cand_repo_clean
+            pat = cand_pat.strip()
+    pat = _strip_leading_dot_slash(pat)
+    if not pat:
+        raise ValidationError("EMPTY_SCOPE_PATTERN", f"Scope pattern '{pattern}' has empty path.")
     p = PurePosixPath(pat)
     if p.is_absolute() or ".." in p.parts:
         raise ValidationError("INVALID_SCOPE_PATTERN", f"Scope pattern '{pattern}' cannot be absolute or contain '..'.")
     return repo_id, pat
 
 
+@lru_cache(maxsize=512)
+def _compile_glob_regex(norm: str) -> Pattern[str]:
+    """Compile gitignore/glob-style path rule ('**', '*', '?', hidden dirs) into an exact regex."""
+    i = 0
+    n = len(norm)
+    out: List[str] = ["^"]
+    while i < n:
+        if norm[i : i + 3] == "**/":
+            out.append("(?:.+/)?")
+            i += 3
+        elif norm[i : i + 3] == "/**" and i + 3 == n:
+            out.append("(?:/.*)?")
+            i += 3
+        elif norm[i : i + 2] == "**":
+            out.append(".*")
+            i += 2
+        elif norm[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif norm[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(norm[i]))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
 def path_matches_rule(rel_path: str, pat: str) -> bool:
     """Match a POSIX relative path against directory prefix ('src/export/'), '**' glob, or exact path."""
-    norm = pat.lstrip("./")
-    if not norm or norm in ("*", "**", "**/*"):
+    norm = _strip_leading_dot_slash(pat)
+    if not norm or norm in ("**", "**/*"):
         return True
     if norm.endswith("/"):
-        return rel_path.startswith(norm) or rel_path == norm.rstrip("/")
-    if norm.endswith("/**"):
-        prefix = norm[:-3]
-        return rel_path == prefix or rel_path.startswith(prefix + "/")
+        base = norm.rstrip("/")
+        return rel_path == base or rel_path.startswith(base + "/")
     if any(ch in norm for ch in "*?["):
-        return fnmatch.fnmatchcase(rel_path, norm) or (
-            "**/" in norm and fnmatch.fnmatchcase(rel_path, norm.replace("**/", ""))
-        )
+        return _compile_glob_regex(norm).match(rel_path) is not None
     # Bare directory or exact file
     return rel_path == norm or rel_path.startswith(norm + "/")
 
@@ -55,11 +98,12 @@ def matches_task_scope(
     scope_rules: Sequence[str],
     *,
     default_repo: str = "default",
+    known_repos: Optional[Iterable[str]] = None,
 ) -> bool:
     if not scope_rules:
         return True
     for rule in scope_rules:
-        r_id, pat = normalize_scope_pattern(rule, default_repo=default_repo)
+        r_id, pat = normalize_scope_pattern(rule, default_repo=default_repo, known_repos=known_repos)
         if r_id in ("*", repo_id) and path_matches_rule(rel_path, pat):
             return True
     return False
@@ -70,7 +114,7 @@ class WorkspaceSnapshot:
     workspace_sha256: str
     task_input_sha256: Optional[str]
     repositories: Dict[str, Dict[str, Any]]
-    # Qualified key "repo_id:rel_path" (or "rel_path" when single default repo) -> file signature string
+    # Qualified key "repo_id:rel_path" (or "rel_path" when single default repo) -> pure content signature
     all_files: Dict[str, str]
     scoped_files: Dict[str, str]
     conflicts: List[str]
@@ -110,8 +154,15 @@ def capture_workspace(
     required_repos: Optional[Sequence[str]] = None,
     max_retries: int = 2,
 ) -> WorkspaceSnapshot:
-    """Scan workspace incrementally via SQLite stat cache, retrying automatically on concurrent index changes."""
+    """Scan physical working-tree contents via SQLite stat cache.
+
+    Crucial invariant: `workspace_sha256` and `task_input_sha256` depend ONLY on physical file
+    modes & content SHA-256s (plus gitlink commits and merge conflicts), NOT on Git index staging
+    or HEAD commit SHAs. Running `git add` or `git commit` without modifying file bytes preserves
+    receipt validity (`VALID_PASS`).
+    """
     repos_map = store.repositories
+    known_repo_ids = set(repos_map.keys())
     default_repo = "default" if "default" in repos_map else sorted(repos_map)[0]
     target_repos = sorted(required_repos) if required_repos else sorted(repos_map)
     for rid in target_repos:
@@ -120,7 +171,7 @@ def capture_workspace(
 
     single_default = list(repos_map.keys()) == ["default"]
 
-    for attempt in range(max_retries + 1):
+    for _attempt in range(max_retries + 1):
         before_guard = _index_guard_token(store, target_repos)
         repo_summaries: Dict[str, Dict[str, Any]] = {}
         all_files: Dict[str, str] = {}
@@ -136,12 +187,15 @@ def capture_workspace(
                 for c_path in sorted(listing.conflicts):
                     all_conflicts.append(f"{prefix}{c_path}")
 
-                # Separate gitlinks (160000) from disk files (regular / symlink)
                 disk_candidates: List[str] = []
                 repo_entries: Dict[str, str] = {}
                 for rel, (mode, oid) in listing.tracked.items():
                     if mode == "160000":
-                        repo_entries[rel] = f"gitlink:{oid}"
+                        sub_dir = root / rel
+                        sub_head = run_git(sub_dir, "rev-parse", "--verify", "--quiet", "HEAD", allow_missing=True) if sub_dir.is_dir() else None
+                        dirty_sub = bool(run_git(sub_dir, "status", "--porcelain", allow_missing=True)) if sub_dir.is_dir() else False
+                        actual_sub = sub_head.decode("ascii", errors="ignore").strip() if sub_head else oid
+                        repo_entries[rel] = f"gitlink:{actual_sub}" + (":dirty" if dirty_sub else "")
                     else:
                         disk_candidates.append(rel)
                 disk_candidates.extend(listing.untracked)
@@ -151,16 +205,19 @@ def capture_workspace(
                     if rel in hashed:
                         imode, sha = hashed[rel]
                         exec_bit = "x" if (imode & 0o100) else "f"
-                        idx_part = listing.tracked[rel][1] if rel in listing.tracked else "untracked"
-                        repo_entries[rel] = f"{exec_bit}:{sha}:{idx_part}"
-                    elif rel in listing.tracked:
-                        # Tracked file deleted in working tree without `git rm`
-                        repo_entries[rel] = f"deleted:{listing.tracked[rel][1]}"
+                        # Pure physical content signature: staging or committing identical bytes never alters this!
+                        repo_entries[rel] = f"{exec_bit}:{sha}"
 
                 for rel, sig in sorted(repo_entries.items()):
                     qkey = f"{prefix}{rel}"
                     all_files[qkey] = sig
-                    if scope_rules and matches_task_scope(rid, rel, scope_rules, default_repo=default_repo):
+                    if scope_rules and matches_task_scope(
+                        rid,
+                        rel,
+                        scope_rules,
+                        default_repo=default_repo,
+                        known_repos=known_repo_ids,
+                    ):
                         scoped_files[qkey] = sig
 
                 repo_summaries[rid] = {
@@ -177,15 +234,15 @@ def capture_workspace(
         if before_guard == after_guard:
             ws_sha = digest(
                 [
-                    "workspace/2",
+                    "workspace/3",
                     store.project_name,
-                    [[rid, repo_summaries[rid]["head_sha"], repo_summaries[rid]["worktree_digest"]] for rid in target_repos],
+                    [[rid, repo_summaries[rid]["worktree_digest"]] for rid in target_repos],
                     all_conflicts,
                 ]
             )
             task_sha: Optional[str] = None
             if scope_rules:
-                task_sha = digest(["task-scope/2", sorted(scope_rules), scoped_files, all_conflicts])
+                task_sha = digest(["task-scope/3", sorted(scope_rules), scoped_files, all_conflicts])
             return WorkspaceSnapshot(
                 workspace_sha256=ws_sha,
                 task_input_sha256=task_sha,

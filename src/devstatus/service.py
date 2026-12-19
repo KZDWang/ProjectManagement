@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import secrets
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .atomic import (
@@ -12,7 +11,6 @@ from .atomic import (
     file_lock,
     has_bidi_override,
     load_json_file,
-    loads_strict,
     now_utc_iso,
     safe_display,
     validate_id,
@@ -21,7 +19,7 @@ from .atomic import (
 from .errors import BlockedError, ValidationError
 from .journal import TaskJournal
 from .specs import inspect_specs
-from .store import ProjectStore
+from .store import ProjectStore, resolve_effective_control, write_shared_control
 from .verify import evaluate_receipt
 from .workspace import capture_workspace, matches_task_scope, normalize_scope_pattern
 
@@ -33,8 +31,12 @@ HANDOFF_BUDGET_BYTES = 32768
 BRIEF_MAX_CHARS = 1500
 
 
+def _task_lock(store: ProjectStore, task_id: str) -> Path:
+    return store.runtime_dir / "locks" / f"task-{task_id}.lock"
+
+
 # ---------------------------------------------------------------------------
-# Task CRUD & Lifecycle
+# Task CRUD & Lifecycle (with Cross-Worktree Live Control Overlay)
 # ---------------------------------------------------------------------------
 
 def load_task(store: ProjectStore, task_id: str) -> Dict[str, Any]:
@@ -45,6 +47,7 @@ def load_task(store: ProjectStore, task_id: str) -> Dict[str, Any]:
     doc, _ = load_json_file(path)
     if doc.get("schema") != TASK_SCHEMA or doc.get("id") != task_id:
         raise ValidationError("INVALID_TASK_FILE", f"Invalid task metadata in {path}.")
+    doc["control"] = resolve_effective_control(store, task_id, doc.get("control", {}))
     return doc
 
 
@@ -63,11 +66,9 @@ def create_task(
     validate_id(task_id, "task_id")
     if not visible_text(title) or has_bidi_override(title):
         raise ValidationError("INVALID_TITLE", "Task title must be non-empty visible text.")
-    task_path = store.task_file(task_id)
-    if task_path.exists():
-        raise ValidationError("TASK_ALREADY_EXISTS", f"Task '{task_id}' already exists.")
 
     repos_cfg = store.repositories
+    known_repos = set(repos_cfg.keys())
     default_repo = "default" if "default" in repos_cfg else sorted(repos_cfg)[0]
     req_repos: Optional[List[str]] = None
     if repositories:
@@ -78,7 +79,7 @@ def create_task(
 
     clean_scope: List[str] = []
     for pat in scope or []:
-        r_id, norm_pat = normalize_scope_pattern(pat, default_repo=default_repo)
+        r_id, _norm_pat = normalize_scope_pattern(pat, default_repo=default_repo, known_repos=known_repos)
         if r_id != "*" and r_id not in repos_cfg:
             raise ValidationError("UNKNOWN_REPO_IN_SCOPE", f"Unknown repo '{r_id}' in scope pattern '{pat}'.")
         clean_scope.append(pat.strip())
@@ -86,27 +87,34 @@ def create_task(
     deps = sorted({validate_id(d, "depends_on") for d in (depends_on or []) if d != task_id})
     specs_req = sorted({validate_id(s, "purpose") for s in (required_specs or [])})
 
-    now = now_utc_iso()
-    doc: Dict[str, Any] = {
-        "schema": TASK_SCHEMA,
-        "id": task_id,
-        "title": title.strip(),
-        "description": description.strip(),
-        "scope": clean_scope,
-        "repositories": req_repos,
-        "depends_on": deps,
-        "required_specs": specs_req,
-        "verify_cmd": verify_cmd.strip() if verify_cmd and verify_cmd.strip() else None,
-        "control": {
+    with file_lock(_task_lock(store, task_id), exclusive=True):
+        task_path = store.task_file(task_id)
+        if task_path.exists():
+            raise ValidationError("TASK_ALREADY_EXISTS", f"Task '{task_id}' already exists.")
+
+        now = now_utc_iso()
+        control = {
             "state": "ACTIVE",
             "reason": "Task created",
             "by": "owner",
             "updated_at": now,
-        },
-        "created_at": now,
-    }
-    atomic_write_json(task_path, doc, pretty=True)
-    return doc
+        }
+        doc: Dict[str, Any] = {
+            "schema": TASK_SCHEMA,
+            "id": task_id,
+            "title": title.strip(),
+            "description": description.strip(),
+            "scope": clean_scope,
+            "repositories": req_repos,
+            "depends_on": deps,
+            "required_specs": specs_req,
+            "verify_cmd": verify_cmd.strip() if verify_cmd and verify_cmd.strip() else None,
+            "control": control,
+            "created_at": now,
+        }
+        atomic_write_json(task_path, doc, pretty=True)
+        write_shared_control(store, task_id, control)
+        return doc
 
 
 def set_task_control(
@@ -123,38 +131,42 @@ def set_task_control(
     if not visible_text(reason) or has_bidi_override(reason):
         raise ValidationError("INVALID_REASON", "Control transition requires a non-empty reason.")
 
-    doc = load_task(store, task_id)
-    if state == "CLOSED" and not force:
-        # Proof-carrying close gate: if verify_cmd or a receipt exists, require VALID_PASS!
-        snap = capture_workspace(
-            store,
-            scope_rules=doc.get("scope") or None,
-            required_repos=doc.get("repositories"),
-        )
-        spec_view = inspect_specs(store, task_id, required_purposes=doc.get("required_specs") or [])
-        ver = evaluate_receipt(store, doc, snap, spec_view)
-        if doc.get("required_specs") and spec_view["status"] != "OK":
-            raise BlockedError(
-                "CLOSE_SPEC_INCOMPLETE",
-                f"Cannot close '{task_id}': required specifications are missing or drifted.",
-                details={"spec_issues": spec_view["issues"]},
+    with file_lock(_task_lock(store, task_id), exclusive=True):
+        doc = load_task(store, task_id)
+        if state == "CLOSED" and not force:
+            snap = capture_workspace(
+                store,
+                scope_rules=doc.get("scope") or None,
+                required_repos=doc.get("repositories"),
             )
-        if (doc.get("verify_cmd") or ver["verdict"] != "MISSING") and ver["status"] != "VALID_PASS":
-            raise BlockedError(
-                "CLOSE_VERIFICATION_REQUIRED",
-                f"Cannot close '{task_id}': verification is {ver['verdict']}/{ver['applicability']}. "
-                f"Run `devstatus verify {task_id}` first (or pass `--force` to override).",
-                details={"stale_reasons": ver["stale_reasons"]},
-            )
+            spec_view = inspect_specs(store, task_id, required_purposes=doc.get("required_specs") or [])
+            ver = evaluate_receipt(store, doc, snap, spec_view)
+            if doc.get("required_specs") and spec_view["status"] != "OK":
+                raise BlockedError(
+                    "CLOSE_SPEC_INCOMPLETE",
+                    f"Cannot close '{task_id}': required specifications are missing or drifted.",
+                    details={"spec_issues": spec_view["issues"]},
+                )
+            if (doc.get("verify_cmd") or ver["verdict"] != "MISSING") and ver["status"] != "VALID_PASS":
+                raise BlockedError(
+                    "CLOSE_VERIFICATION_REQUIRED",
+                    f"Cannot close '{task_id}': verification is {ver['verdict']}/{ver['applicability']}. "
+                    f"Run `devstatus verify {task_id}` first (or pass `--force` to override).",
+                    details={"stale_reasons": ver["stale_reasons"]},
+                )
 
-    now = now_utc_iso()
-    doc["control"] = {
-        "state": state,
-        "reason": reason.strip(),
-        "by": validate_id(by, "by"),
-        "updated_at": now,
-    }
-    atomic_write_json(store.task_file(task_id), doc, pretty=True)
+        now = now_utc_iso()
+        new_control = {
+            "state": state,
+            "reason": reason.strip(),
+            "by": validate_id(by, "by"),
+            "updated_at": now,
+        }
+        doc["control"] = new_control
+        atomic_write_json(store.task_file(task_id), doc, pretty=True)
+        # Mirror immediately into <git-common-dir>/devstatus/controls.json so all local worktrees see it in 0ms!
+        write_shared_control(store, task_id, new_control)
+
     if state == "CLOSED":
         release_task(store, task_id, force=True)
     return doc
@@ -171,7 +183,6 @@ def _load_clean_claims(store: ProjectStore) -> Dict[str, Dict[str, Any]]:
     claims = raw_doc.get("claims", {})
     if not isinstance(claims, dict):
         return {}
-    # Automatically reap claims whose git worktree directory was removed from disk
     cleaned: Dict[str, Dict[str, Any]] = {}
     for tid, info in claims.items():
         wt_path = info.get("worktree")
@@ -180,18 +191,23 @@ def _load_clean_claims(store: ProjectStore) -> Dict[str, Dict[str, Any]]:
     return cleaned
 
 
-def _scopes_potentially_overlap(scope_a: Sequence[str], scope_b: Sequence[str]) -> bool:
+def _scopes_potentially_overlap(
+    scope_a: Sequence[str],
+    scope_b: Sequence[str],
+    *,
+    known_repos: Optional[Sequence[str]] = None,
+) -> bool:
+    """Empty scope means full-repository write scope, which overlaps with any claim!"""
     if not scope_a or not scope_b:
-        return False
+        return True
 
     def _prefix(rule: str) -> Tuple[str, str]:
-        rid, pat = normalize_scope_pattern(rule)
-        clean = pat.lstrip("./")
-        for idx, ch in enumerate(clean):
+        rid, pat = normalize_scope_pattern(rule, known_repos=known_repos)
+        for idx, ch in enumerate(pat):
             if ch in "*?[":
-                clean = clean[:idx]
+                pat = pat[:idx]
                 break
-        return rid, clean.rstrip("/")
+        return rid, pat.rstrip("/")
 
     for ra in scope_a:
         rid_a, pa = _prefix(ra)
@@ -229,6 +245,7 @@ def claim_task(
     validate_id(owner, "owner")
     wt = store.worktree_id
     my_scope = doc.get("scope") or []
+    known_repos = list(store.repositories.keys())
 
     with file_lock(store.claims_lock, exclusive=True):
         claims = _load_clean_claims(store)
@@ -240,15 +257,16 @@ def claim_task(
                 details={"claim": existing},
             )
 
-        if not force and my_scope:
+        if not force:
             for other_tid, other_claim in claims.items():
                 if other_tid == task_id or other_claim.get("worktree") == wt:
                     continue
                 other_scope = other_claim.get("scope") or []
-                if _scopes_potentially_overlap(my_scope, other_scope):
+                if _scopes_potentially_overlap(my_scope, other_scope, known_repos=known_repos):
                     raise BlockedError(
                         "SCOPE_COLLISION_ACROSS_WORKTREES",
-                        f"Task '{task_id}' scope {my_scope} overlaps with '{other_tid}' claimed in worktree '{other_claim['worktree']}'.",
+                        f"Task '{task_id}' scope {my_scope or ['<entire-workspace>']} overlaps with '{other_tid}' "
+                        f"claimed in worktree '{other_claim['worktree']}'.",
                         details={"conflicting_task": other_tid, "conflicting_claim": other_claim},
                     )
 
@@ -334,7 +352,7 @@ def _unmet_dependencies(store: ProjectStore, task_doc: Dict[str, Any]) -> List[D
         if not dep_path.is_file():
             unmet.append({"task_id": dep_id, "state": "MISSING"})
             continue
-        dep_doc, _ = load_json_file(dep_path)
+        dep_doc = load_task(store, dep_id)
         st = dep_doc.get("control", {}).get("state", "ACTIVE")
         if st != "CLOSED":
             unmet.append({"task_id": dep_id, "state": st})
@@ -360,7 +378,6 @@ def _bound_handoff_events(packet: Dict[str, Any], budget: int = HANDOFF_BUDGET_B
             "next_step": "Control metadata exceeds 32 KiB budget; run `devstatus history` to inspect.",
         }
 
-    # Priority 1: active limits, decisions, choices, pending STARTs, and failed attempts
     priority_ids = set(packet["journal_summary"]["pending"])
     for group in ("limits", "decisions", "choices"):
         priority_ids.update(packet["journal_summary"][group].values())
@@ -452,12 +469,18 @@ def assemble_handoff(store: ProjectStore, task_id: str, *, bounded: bool = True)
     if j_state["pending"]:
         blockers.append({"code": "UNRESOLVED_ATTEMPT", "pending_ids": j_state["pending"]})
     for issue in spec_view["issues"]:
-        if issue["code"] in ("MISSING_REQUIRED_SPEC", "UNADOPTED_DRAFT_ONLY", "SPEC_DRIFT", "SPEC_FILE_MISSING"):
+        if issue["code"] in (
+            "MISSING_REQUIRED_SPEC",
+            "UNADOPTED_DRAFT_ONLY",
+            "SPEC_DRIFT",
+            "SPEC_FILE_MISSING",
+            "BROKEN_REFERENCE",
+            "MISSING_ANCHOR",
+        ):
             blockers.append(issue)
 
     can_continue = len(blockers) == 0
 
-    # Derive explicit allowed actions & concrete next step
     if ctrl["state"] == "PAUSED":
         allowed_actions = ["read", "inspect"]
         next_step = f"STOP — Task is PAUSED by {ctrl['by']}: \"{ctrl['reason']}\". Wait for `devstatus task resume {task_id}`."
@@ -471,24 +494,31 @@ def assemble_handoff(store: ProjectStore, task_id: str, *, bounded: bool = True)
         dep_names = ", ".join(f"{d['task_id']} ({d['state']})" for d in unmet_deps)
         allowed_actions = ["read"]
         next_step = f"Blocked by unfinished dependencies: {dep_names}."
+    elif snapshot.conflicts:
+        allowed_actions = ["read", "resolve_conflicts"]
+        next_step = f"Resolve Git merge conflicts before continuing: {', '.join(snapshot.conflicts[:5])}."
     elif j_state["pending"]:
         allowed_actions = ["read", "resolve_attempt"]
         next_step = f"Unresolved attempt {j_state['pending'][0]} in progress; inspect outcome and record RESULT before retrying."
-    elif any(i["code"] in ("MISSING_REQUIRED_SPEC", "UNADOPTED_DRAFT_ONLY", "SPEC_DRIFT") for i in spec_view["issues"]):
+    elif any(
+        i["code"]
+        in ("MISSING_REQUIRED_SPEC", "UNADOPTED_DRAFT_ONLY", "SPEC_DRIFT", "SPEC_FILE_MISSING", "BROKEN_REFERENCE", "MISSING_ANCHOR")
+        for i in spec_view["issues"]
+    ):
         allowed_actions = ["read", "draft_spec"]
-        next_step = f"Required specification is unadopted or drifted. Ask human owner to run `devstatus spec adopt {task_id} <file>`."
+        next_step = f"Required specification is unadopted, drifted, or has broken links. Ask owner to run `devstatus spec adopt -t {task_id} <file>`."
     elif verification["verdict"] == "FAIL":
         allowed_actions = ["read", "edit_in_scope", "verify", "log"]
-        cmd_hint = verification["command"] or task_doc.get("verify_cmd") or "<test-cmd>"
-        next_step = f"Fix failing verification (`{cmd_hint}`) and re-run `devstatus verify {task_id}`."
-    elif verification["applicability"] in ("STALE", "UNSTABLE") or (
+        cmd_hint = task_doc.get("verify_cmd") or verification["command"] or "<test-cmd>"
+        next_step = f"Fix failing verification (`{cmd_hint}`) and re-run `devstatus verify -t {task_id} -- {cmd_hint}`."
+    elif verification["applicability"] in ("STALE", "UNSTABLE", "COMMAND_MISMATCH") or (
         verification["verdict"] == "MISSING" and task_doc.get("verify_cmd")
     ):
         allowed_actions = ["read", "edit_in_scope", "verify", "log"]
-        cmd_hint = verification["command"] or task_doc.get("verify_cmd") or "<test-cmd>"
+        cmd_hint = task_doc.get("verify_cmd") or verification["command"] or "<test-cmd>"
         next_step = (
             j_state["latest_next_step"]
-            or f"Verification is {verification['verdict']}/{verification['applicability']}. Run `devstatus verify {task_id} -- {cmd_hint}`."
+            or f"Verification is {verification['verdict']}/{verification['applicability']}. Run `devstatus verify -t {task_id} -- {cmd_hint}`."
         )
     else:
         allowed_actions = ["read", "edit_in_scope", "verify", "log", "close"]
@@ -497,7 +527,6 @@ def assemble_handoff(store: ProjectStore, task_id: str, *, bounded: bool = True)
             or "Evidence and verification match current inputs. Ready for next edit or `devstatus task close`."
         )
 
-    # Active human/working decisions separated explicitly from formal spec adoption!
     by_id = {r["id"]: r for r in j_state["history"]}
     working_choices = {
         obj: {"id": eid, "text": by_id[eid]["text"], "applicability": by_id[eid]["applicability"]}
@@ -598,7 +627,6 @@ def render_brief(packet: Dict[str, Any], *, max_chars: int = BRIEF_MAX_CHARS) ->
     if ctrl["state"] != "ACTIVE":
         lines.append(f"Control note: {ctrl['state']} by {ctrl['by']} — {safe_display(ctrl['reason'])}")
 
-    # Spec line
     adopted = packet.get("adopted_specs") or {}
     drafts = packet.get("draft_specs") or {}
     if adopted:
@@ -608,7 +636,6 @@ def render_brief(packet: Dict[str, Any], *, max_chars: int = BRIEF_MAX_CHARS) ->
         parts = [f"{p}={info['version']} (DRAFT ONLY — not adopted)" for p, info in sorted(drafts.items())]
         lines.append("Specs: " + "; ".join(parts))
 
-    # Verification line
     if ver["verdict"] == "MISSING":
         v_line = "Verification: MISSING (no receipt recorded)"
     else:
@@ -617,7 +644,6 @@ def render_brief(packet: Dict[str, Any], *, max_chars: int = BRIEF_MAX_CHARS) ->
             v_line += " — " + "; ".join(ver["stale_reasons"])
     lines.append(safe_display(v_line))
 
-    # Scope & limits
     if task.get("scope"):
         lines.append("Allowed write scope: " + ", ".join(task["scope"]))
     limits = packet.get("working_notes", {}).get("limits") or {}
@@ -625,12 +651,10 @@ def render_brief(packet: Dict[str, Any], *, max_chars: int = BRIEF_MAX_CHARS) ->
         lim_str = "; ".join(f"{slot}: {info['text']}" for slot, info in sorted(limits.items()))
         lines.append("Active limits: " + safe_display(lim_str))
 
-    # Blockers
     if packet["blockers"]:
         b_codes = ", ".join(b["code"] for b in packet["blockers"])
         lines.append(f"Blockers: {b_codes}")
 
-    # Failed attempts to avoid repeating
     failed = packet.get("journal_summary", {}).get("failed_attempts") or []
     if failed:
         recent = failed[-2:]
@@ -665,28 +689,83 @@ class AgentSlot:
 # Deterministic Host Guard (PreToolUse write check & Stop completion gate)
 # ---------------------------------------------------------------------------
 
-_PROTECTED_EVIDENCE_FILES = frozenset({"receipt.json", "decisions.jsonl", "decisions.witness.json"})
+def _locate_repo_for_path(store: ProjectStore, resolved: Path) -> Optional[Tuple[str, str]]:
+    """Return (repo_id, rel_posix_path) if `resolved` falls inside one of the workspace repositories."""
+    for rid, r_root in store.repositories.items():
+        if resolved == r_root or r_root in resolved.parents:
+            return rid, resolved.relative_to(r_root).as_posix()
+    return None
 
 
 def check_write_guard(
     store: ProjectStore,
     task_id: Optional[str],
     target_path: str,
+    *,
+    base_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Validate whether an agent is permitted to edit/write `target_path` right now."""
-    resolved = (store.workspace_root / target_path).resolve() if not Path(target_path).is_absolute() else Path(target_path).resolve()
+    anchor = (base_dir or store.workspace_root).resolve()
+    resolved = (anchor / target_path).resolve() if not Path(target_path).is_absolute() else Path(target_path).resolve()
 
-    # Block direct agent tampering with evidence receipts & spec ledgers!
-    if store.contract_dir in resolved.parents:
-        if resolved.name in _PROTECTED_EVIDENCE_FILES:
-            raise BlockedError(
-                "FORGED_EVIDENCE_BLOCKED",
-                f"Direct edits to DevStatus evidence file '{resolved.name}' are forbidden. Use `devstatus verify` or `devstatus spec`.",
-            )
+    # 1. Always block direct agent edits to .devstatus/**, runtime_dir/**, and .claude/settings.json!
+    if (
+        resolved == store.contract_dir
+        or store.contract_dir in resolved.parents
+        or resolved == store.runtime_dir
+        or store.runtime_dir in resolved.parents
+    ):
+        raise BlockedError(
+            "FORGED_EVIDENCE_BLOCKED",
+            f"Direct edits to DevStatus state file '{resolved.name}' are forbidden. Use `devstatus` CLI subcommands.",
+        )
+
+    claude_settings = (store.workspace_root / ".claude" / "settings.json").resolve()
+    if resolved == claude_settings:
+        raise BlockedError(
+            "HOOK_TAMPER_BLOCKED",
+            "Direct edits to `.claude/settings.json` hook guardrails are blocked during active tasks.",
+        )
+
+    # 2. Enforce workspace containment (prevent writes escaping workspace_root entirely)
+    repo_loc = _locate_repo_for_path(store, resolved)
+    if repo_loc is None and store.workspace_root not in resolved.parents and resolved != store.workspace_root:
+        raise BlockedError(
+            "OUTSIDE_WORKSPACE_WRITE",
+            f"Blocked write outside workspace '{store.workspace_root}': {resolved}",
+        )
+
+    # 3. Global cross-worktree claim check — runs EVEN WHEN `task_id` is None or bound to a different task!
+    claims = get_claims(store)
+    repos = store.repositories
+    known_repos = set(repos.keys())
+    default_repo = "default" if "default" in repos else sorted(repos)[0]
+
+    if repo_loc is not None:
+        hit_rid, hit_rel = repo_loc
+        for claimed_tid, claim_info in claims.items():
+            if claim_info.get("worktree") == store.worktree_id:
+                continue
+            claimed_scope = claim_info.get("scope") or []
+            # Empty scope means the other worktree claimed full-repo write ownership
+            if not claimed_scope or matches_task_scope(
+                hit_rid,
+                hit_rel,
+                claimed_scope,
+                default_repo=default_repo,
+                known_repos=known_repos,
+            ):
+                raise BlockedError(
+                    "CLAIMED_BY_OTHER_WORKTREE",
+                    f"Blocked write to '{hit_rel}': path is locked by task '{claimed_tid}' "
+                    f"claimed in worktree '{claim_info.get('worktree')}' (owner: {claim_info.get('owner')}).",
+                    details={"conflicting_task": claimed_tid, "claim": claim_info},
+                )
 
     if task_id is None:
-        return {"allowed": True, "reason": "No active task bound."}
+        return {"allowed": True, "reason": "No active task bound; no foreign worktree claim matched."}
 
+    # 4. Task-specific control, dependency, limit, and scope checks
     task_doc = load_task(store, task_id)
     ctrl = task_doc["control"]
     if ctrl["state"] == "PAUSED":
@@ -700,16 +779,13 @@ def check_write_guard(
             f"Blocked write to '{target_path}': task '{task_id}' is CLOSED. Reopen or switch tasks first.",
         )
 
-    # Check cross-worktree claim collision
-    claims = get_claims(store)
-    claim = claims.get(task_id)
-    if claim and claim.get("worktree") != store.worktree_id:
+    own_claim = claims.get(task_id)
+    if own_claim and own_claim.get("worktree") != store.worktree_id:
         raise BlockedError(
             "CLAIMED_BY_OTHER_WORKTREE",
-            f"Blocked write: task '{task_id}' is currently claimed by another worktree ({claim['worktree']}).",
+            f"Blocked write: task '{task_id}' is currently claimed by another worktree ({own_claim['worktree']}).",
         )
 
-    # Check dependencies
     unmet = _unmet_dependencies(store, task_doc)
     if unmet:
         names = ", ".join(f"{u['task_id']} ({u['state']})" for u in unmet)
@@ -718,11 +794,10 @@ def check_write_guard(
             f"Blocked write: task '{task_id}' waits on unfinished dependencies: {names}.",
         )
 
-    # Check journal active write/all limits
     j_view = TaskJournal(store, task_id).show()
     limits = j_view["state"]["limits"]
     by_id = {r["id"]: r for r in j_view["state"]["history"]}
-    for slot, eid in limits.items():
+    for _slot, eid in limits.items():
         lim = by_id.get(eid, {})
         if lim.get("action", "all") in ("all", "write", "edit"):
             raise BlockedError(
@@ -730,21 +805,19 @@ def check_write_guard(
                 f"Blocked write: active limit '{eid}' on task '{task_id}' ({lim.get('text')}).",
             )
 
-    # Check task scope boundary
     scope_rules: List[str] = task_doc.get("scope") or []
-    if scope_rules and store.contract_dir not in resolved.parents:
-        repos = store.repositories
-        default_repo = "default" if "default" in repos else sorted(repos)[0]
-        matched_any_repo = False
+    if scope_rules:
         allowed_in_scope = False
-        for rid, r_root in repos.items():
-            if resolved == r_root or r_root in resolved.parents:
-                matched_any_repo = True
-                rel = resolved.relative_to(r_root).as_posix()
-                if matches_task_scope(rid, rel, scope_rules, default_repo=default_repo):
-                    allowed_in_scope = True
-                    break
-        if not matched_any_repo or not allowed_in_scope:
+        if repo_loc is not None:
+            hit_rid, hit_rel = repo_loc
+            allowed_in_scope = matches_task_scope(
+                hit_rid,
+                hit_rel,
+                scope_rules,
+                default_repo=default_repo,
+                known_repos=known_repos,
+            )
+        if not allowed_in_scope:
             try:
                 disp = resolved.relative_to(store.workspace_root).as_posix()
             except ValueError:
@@ -781,12 +854,12 @@ def check_stop_guard(store: ProjectStore, task_id: Optional[str]) -> Dict[str, A
     ver = evaluate_receipt(store, task_doc, snap, spec_view)
 
     if ver["status"] != "VALID_PASS":
-        cmd_hint = ver["command"] or verify_cmd or "<test-command>"
+        cmd_hint = verify_cmd or ver["command"] or "<test-command>"
         reasons = "; ".join(ver["stale_reasons"]) or f"{ver['verdict']}/{ver['applicability']}"
         raise BlockedError(
             "VERIFICATION_REQUIRED_BEFORE_STOP",
             f"Cannot finish turn with unverified changes on task '{task_id}' ({reasons}). "
-            f"Run `devstatus verify {task_id} -- {cmd_hint}` before stopping.",
+            f"Run `devstatus verify -t {task_id} -- {cmd_hint}` before stopping.",
             details={"verification": {k: v for k, v in ver.items() if k != "receipt"}},
         )
 

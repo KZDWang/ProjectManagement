@@ -5,10 +5,11 @@ DevStatus separates **Git-committed team contracts** from **worktree-shared loca
 ```text
 .devstatus/ (Git-tracked)                  <git-common-dir>/devstatus/ (Worktree-shared local)
   ├── config.json                            ├── claims.json (atomic cross-worktree locks)
-  └── tasks/<ID>/                            ├── journals/<ID>/events.jsonl + snapshot.json
-      ├── task.json (scope, control)         ├── anchors/<ID>.anchor.json (truncation witness)
-      ├── specs/ + decisions.jsonl           ├── state.sqlite (stat SHA-256 cache + FTS5)
-      └── receipt.json (input pins)          └── logs/<ID>/*.log (raw test output)
+  └── tasks/<ID>/                            ├── controls.json (0ms cross-worktree PAUSED overlay)
+      ├── task.json (scope, control)         ├── journals/<ID>/events.jsonl + snapshot.json
+      ├── specs/ + decisions.jsonl           ├── anchors/<ID>.anchor.json (truncation witness)
+      └── receipt.json (input pins)          ├── state.sqlite (stat SHA-256 cache + FTS5)
+                                             └── logs/<ID>/*.log (raw test output)
 ```
 
 ## Module Responsibilities (`src/devstatus/`)

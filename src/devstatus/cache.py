@@ -43,6 +43,16 @@ CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
 """
 
 
+def _is_corruption_error(exc: sqlite3.DatabaseError) -> bool:
+    """Distinguish genuine file corruption from transient lock/busy contention."""
+    if isinstance(exc, sqlite3.OperationalError):
+        msg = str(exc).lower()
+        if "locked" in msg or "busy" in msg:
+            return False
+    msg = str(exc).lower()
+    return "malformed" in msg or "not a database" in msg or "corrupt" in msg or not isinstance(exc, sqlite3.OperationalError)
+
+
 def _stream_file_sha256(path: Path) -> Tuple[os.stat_result, str]:
     """Hash a regular file or symlink target without following symlinks outside."""
     st = path.lstat()
@@ -83,13 +93,14 @@ class StateCache:
     def _open_or_reset(self) -> sqlite3.Connection:
         for attempt in range(2):
             try:
-                conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+                conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+                conn.execute("PRAGMA busy_timeout=15000;")
                 conn.execute("PRAGMA journal_mode=WAL;")
                 conn.execute("PRAGMA synchronous=NORMAL;")
                 conn.executescript(_SCHEMA_SQL)
                 return conn
-            except sqlite3.DatabaseError:
-                if attempt == 0:
+            except sqlite3.DatabaseError as exc:
+                if attempt == 0 and _is_corruption_error(exc):
                     for suffix in ("", "-wal", "-shm"):
                         try:
                             Path(str(self.db_path) + suffix).unlink()
@@ -114,7 +125,7 @@ class StateCache:
         self.close()
 
     def hash_files(self, repo_key: str, repo_root: Path, rel_paths: Iterable[str]) -> Dict[str, Tuple[int, str]]:
-        """Return {rel_path: (imode, sha256)} using stat cache with a 1-second racy-git safety window."""
+        """Return {rel_path: (imode, sha256)} using stat cache with read+write racy-git protection."""
         paths = sorted(set(rel_paths))
         if not paths:
             return {}
@@ -133,6 +144,7 @@ class StateCache:
         now_ns = time.time_ns()
         results: Dict[str, Tuple[int, str]] = {}
         updates: List[Tuple[Any, ...]] = []
+        racy_evict: List[str] = []
         live_set = set(paths)
 
         for rel in paths:
@@ -144,7 +156,7 @@ class StateCache:
 
             imode = stat.S_IFMT(st.st_mode) | stat.S_IMODE(st.st_mode)
             row = cached.get(rel)
-            # Racy-git guard: never trust stat-only hit if modified/changed within the last 1 second
+            # Racy-git guard: only trust stat cache if file timestamps are strictly older than 1s
             safe_age = (now_ns - st.st_mtime_ns > 1_000_000_000) and (now_ns - st.st_ctime_ns > 1_000_000_000)
             if (
                 row is not None
@@ -161,22 +173,31 @@ class StateCache:
                 continue
             after_imode = stat.S_IFMT(after_st.st_mode) | stat.S_IMODE(after_st.st_mode)
             results[rel] = (stat.S_IMODE(after_st.st_mode), digest)
-            if stat.S_ISREG(after_st.st_mode):
-                updates.append(
-                    (
-                        repo_key,
-                        rel,
-                        after_st.st_dev,
-                        after_st.st_ino,
-                        after_imode,
-                        after_st.st_size,
-                        after_st.st_mtime_ns,
-                        after_st.st_ctime_ns,
-                        digest,
-                    )
-                )
 
-        stale_keys = [k for k in cached if k not in live_set]
+            if stat.S_ISREG(after_st.st_mode):
+                write_safe = (
+                    (time.time_ns() - after_st.st_mtime_ns > 1_000_000_000)
+                    and (time.time_ns() - after_st.st_ctime_ns > 1_000_000_000)
+                )
+                if write_safe:
+                    updates.append(
+                        (
+                            repo_key,
+                            rel,
+                            after_st.st_dev,
+                            after_st.st_ino,
+                            after_imode,
+                            after_st.st_size,
+                            after_st.st_mtime_ns,
+                            after_st.st_ctime_ns,
+                            digest,
+                        )
+                    )
+                elif rel in cached:
+                    # Evict any prior row so a sub-second in-place rewrite cannot serve a stale hash later
+                    racy_evict.append(rel)
+
+        stale_keys = [k for k in cached if k not in live_set] + racy_evict
         if updates or stale_keys:
             try:
                 with self._conn:
@@ -189,7 +210,7 @@ class StateCache:
                             """,
                             updates,
                         )
-                    if stale_keys and len(stale_keys) < 5000:
+                    if stale_keys and len(stale_keys) < 10000:
                         self._conn.executemany(
                             "DELETE FROM file_hashes WHERE repo_key = ? AND rel_path = ?",
                             [(repo_key, k) for k in stale_keys],

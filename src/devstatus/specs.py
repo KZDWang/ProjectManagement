@@ -22,7 +22,7 @@ from .atomic import (
     visible_text,
 )
 from .errors import BlockedError, IntegrityError, ValidationError
-from .store import ProjectStore
+from .store import ProjectStore, resolve_effective_control
 
 SPEC_DECISION_SCHEMA = "devstatus-spec-decision/2"
 DECISION_KINDS = frozenset({"DRAFT", "ADOPT", "REJECT", "DISCUSS"})
@@ -233,7 +233,8 @@ def record_spec_decision(
     if not task_path.is_file():
         raise ValidationError("UNKNOWN_TASK", f"Task '{task_id}' does not exist.")
     task_doc, _ = load_json_file(task_path)
-    state = task_doc.get("control", {}).get("state", "ACTIVE")
+    eff_control = resolve_effective_control(store, task_id, task_doc.get("control", {}))
+    state = eff_control.get("state", "ACTIVE")
     if kind == "ADOPT" and state in ("PAUSED", "CLOSED"):
         raise BlockedError(
             f"TASK_{state}",

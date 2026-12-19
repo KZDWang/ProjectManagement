@@ -1,7 +1,7 @@
 """Inversion-of-Control (IoC) host integrations for Claude Code, OpenAI Codex, and Hermes Agent."""
 from __future__ import annotations
 
-import json
+import shutil
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -23,8 +23,8 @@ This repository tracks task handoffs, adopted specs, and verification receipts i
 1. **Start / Resume**: Run `devstatus brief` to inspect active task state, adopted specs, stale checks, and prior failed attempts.
 2. **Worktrees**: Before editing in a parallel worktree, run `devstatus task claim <TASK_ID>` to prevent scope collisions.
 3. **Respect Stops**: Never edit files outside the task's allowed `scope`, and stop immediately if a task is `PAUSED`.
-4. **Log Pitfalls**: Record failed approaches with `devstatus log --failed "<what broke>" --next "<next plan>"`.
-5. **Prove Before Done**: Never claim completion without a fresh receipt from `devstatus verify -- <test-command>`.
+4. **Log Pitfalls**: Record failed approaches with `devstatus log -t <TASK_ID> --failed "<what broke>" --next "<next plan>"`.
+5. **Prove Before Done**: Never claim completion without a fresh receipt from `devstatus verify -t <TASK_ID> -- <test-command>`.
 {_AGENTS_END}
 """
 
@@ -54,7 +54,7 @@ Use `devstatus` whenever working in a repository containing `.devstatus/` so han
 3. **Record Failed Hypotheses & Decisions**:
    Keep `MEMORY.md` lean for durable preferences; write task-level trial outcomes to DevStatus:
    ```bash
-   devstatus log <TASK_ID> --failed "Approach X failed on edge case Y" --next "Switch to Z"
+   devstatus log -t <TASK_ID> --failed "Approach X failed on edge case Y" --next "Switch to Z"
    ```
    Search past pitfalls across tasks in <1ms:
    ```bash
@@ -64,17 +64,20 @@ Use `devstatus` whenever working in a repository containing `.devstatus/` so han
 4. **Verify With Hash-Pinned Receipt**:
    Before reporting completion, run tests through `devstatus verify`:
    ```bash
-   devstatus verify <TASK_ID> -- <pytest / npm test / cargo test>
+   devstatus verify -t <TASK_ID> -- <pytest / npm test / cargo test>
    ```
    If any scoped file is edited afterward, the receipt automatically becomes `STALE` and must be re-verified.
 """
 
 
-def _cli_command_expr(store: ProjectStore) -> str:
+def _claude_hook_command(store: ProjectStore) -> str:
+    """Resolve a subdirectory-safe command string for Claude Code settings.json."""
     local_launcher = store.workspace_root / "devstatus"
     if local_launcher.is_file():
-        return "./devstatus"
-    return "devstatus"
+        return '"$CLAUDE_PROJECT_DIR"/devstatus guard --cc-hook'
+    if shutil.which("devstatus"):
+        return "devstatus guard --cc-hook"
+    return "python3 -m devstatus.cli guard --cc-hook"
 
 
 def install_claude_code_hooks(store: ProjectStore) -> Path:
@@ -85,7 +88,7 @@ def install_claude_code_hooks(store: ProjectStore) -> Path:
     else:
         settings = {}
 
-    cmd_bin = _cli_command_expr(store)
+    hook_cmd = _claude_hook_command(store)
     hooks_cfg = settings.setdefault("hooks", {})
     if not isinstance(hooks_cfg, dict):
         hooks_cfg = {}
@@ -94,15 +97,15 @@ def install_claude_code_hooks(store: ProjectStore) -> Path:
     desired = {
         "SessionStart": {
             "matcher": "",
-            "command": f"{cmd_bin} guard --cc-hook",
+            "command": hook_cmd,
         },
         "PreToolUse": {
-            "matcher": "Edit|Write|MultiEdit",
-            "command": f"{cmd_bin} guard --cc-hook",
+            "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+            "command": hook_cmd,
         },
         "Stop": {
             "matcher": "",
-            "command": f"{cmd_bin} guard --cc-hook",
+            "command": hook_cmd,
         },
     }
 
@@ -111,7 +114,6 @@ def install_claude_code_hooks(store: ProjectStore) -> Path:
         if not isinstance(existing_list, list):
             existing_list = []
 
-        # Remove older devstatus hook entries before inserting canonical entry
         filtered: List[Dict[str, Any]] = []
         for group in existing_list:
             if not isinstance(group, dict):
@@ -150,9 +152,10 @@ def install_agents_md(store: ProjectStore) -> Path:
         if _AGENTS_BEGIN in existing and _AGENTS_END in existing:
             start = existing.index(_AGENTS_BEGIN)
             end = existing.index(_AGENTS_END) + len(_AGENTS_END)
-            updated = existing[:start].rstrip() + "\n\n" + _AGENTS_BLOCK.strip() + "\n" + existing[end:].lstrip()
-            if not existing[:start].strip():
-                updated = _AGENTS_BLOCK.strip() + ("\n\n" + existing[end:].lstrip() if existing[end:].strip() else "\n")
+            before_part = existing[:start].rstrip()
+            after_part = existing[end:].lstrip()
+            pieces = [p for p in (before_part, _AGENTS_BLOCK.strip(), after_part) if p]
+            updated = "\n\n".join(pieces) + "\n"
         else:
             updated = existing.rstrip() + "\n\n" + _AGENTS_BLOCK
     else:
@@ -207,7 +210,6 @@ def install_hosts(
         if h == "cc":
             p = install_claude_code_hooks(store)
             installed["cc"] = str(p.relative_to(store.workspace_root))
-            # Claude Code >= 2.1 also reads AGENTS.md; ensure static block exists
             ag = install_agents_md(store)
             installed.setdefault("agents_md", str(ag.relative_to(store.workspace_root)))
         elif h == "codex":
