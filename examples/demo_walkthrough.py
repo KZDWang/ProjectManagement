@@ -2,6 +2,7 @@
 """Self-contained walkthrough demonstrating DevStatus across edits, pauses, and Git worktrees."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -9,10 +10,12 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = str(ROOT / "devstatus")
+# The walkthrough plays the human owner, so drop agent-session markers it may inherit.
+OWNER_ENV = {k: v for k, v in os.environ.items() if k not in ("DEVSTATUS_AGENT", "CLAUDECODE")}
 
 
 def run(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run([sys.executable, CLI, "-C", str(cwd), *args], capture_output=True, text=True)
+    proc = subprocess.run([sys.executable, CLI, "-C", str(cwd), *args], capture_output=True, text=True, env=OWNER_ENV)
     if check and proc.returncode != 0:
         raise RuntimeError(f"Command failed ({proc.returncode}): {args}\n{proc.stderr}")
     return proc

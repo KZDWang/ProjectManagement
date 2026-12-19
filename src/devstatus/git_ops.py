@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -27,7 +28,7 @@ def git_env() -> Dict[str, str]:
     path_dir = str(Path(GIT_BIN).parent) if "/" in GIT_BIN else ""
     base_path = os.environ.get("PATH", "/usr/bin:/bin")
     full_path = f"{path_dir}:{base_path}" if path_dir else base_path
-    return {
+    env = {
         "PATH": full_path,
         "LC_ALL": "C",
         "GIT_TERMINAL_PROMPT": "0",
@@ -35,14 +36,29 @@ def git_env() -> Dict[str, str]:
         "GIT_NO_LAZY_FETCH": "1",
         "GIT_OPTIONAL_LOCKS": "0",
     }
+    # Keep HOME/XDG so the user's global core.excludesFile applies: otherwise globally ignored files (secrets,
+    # build output) would be hashed into receipts and written into last-green snapshot refs.
+    for name in ("HOME", "XDG_CONFIG_HOME"):
+        if os.environ.get(name):
+            env[name] = os.environ[name]
+    return env
 
 
-def run_git(cwd: Path, *args: str, allow_missing: bool = False, timeout: int = 20) -> Optional[bytes]:
+def run_git(
+    cwd: Path,
+    *args: str,
+    allow_missing: bool = False,
+    timeout: int = 20,
+    extra_env: Optional[Dict[str, str]] = None,
+) -> Optional[bytes]:
     cmd = [GIT_BIN, "--no-optional-locks", "-C", str(cwd), *args]
+    env = git_env()
+    if extra_env:
+        env.update(extra_env)
     try:
         proc = subprocess.run(
             cmd,
-            env=git_env(),
+            env=env,
             capture_output=True,
             stdin=subprocess.DEVNULL,
             timeout=timeout,
@@ -114,6 +130,14 @@ _EPHEMERAL_UNTRACKED_DIRS = frozenset(
     }
 )
 _EPHEMERAL_UNTRACKED_FILES = frozenset({".DS_Store", ".coverage"})
+
+
+def ephemeral_exclude_pathspecs() -> List[str]:
+    """Git pathspecs excluding the same untracked cache byproducts that workspace scans ignore."""
+    specs = [f":(exclude,glob)**/{d}/**" for d in sorted(_EPHEMERAL_UNTRACKED_DIRS)]
+    specs += [f":(exclude,glob)**/{f}" for f in sorted(_EPHEMERAL_UNTRACKED_FILES)]
+    specs += [":(exclude,glob)**/*.pyc", ":(exclude,glob)**/*.pyo"]
+    return specs
 
 
 def _is_internal_devstatus_path(rel_path: str) -> bool:
@@ -201,3 +225,59 @@ def list_worktrees(repo_root: Path) -> List[Dict[str, Optional[str]]]:
     if current:
         items.append(current)
     return items
+
+
+def git_blob_sha1(data: bytes) -> str:
+    """Object ID Git would assign to `data` as a blob (lets us compare files with HEAD without spawning git)."""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def head_tree_blobs(repo_root: Path, rel_dir: str) -> Dict[str, str]:
+    """Map file name -> blob ID for files committed at HEAD directly under `rel_dir`."""
+    raw = run_git(repo_root, "ls-tree", "-z", "HEAD", "--", rel_dir.rstrip("/") + "/", allow_missing=True)
+    blobs: Dict[str, str] = {}
+    for record in (raw or b"").split(b"\0"):
+        if not record:
+            continue
+        meta, _, path = record.partition(b"\t")
+        parts = meta.split()
+        if len(parts) == 3 and parts[1] == b"blob":
+            blobs[os.fsdecode(path).rsplit("/", 1)[-1]] = parts[2].decode("ascii")
+    return blobs
+
+
+def last_commit_paths(repo_root: Path) -> List[str]:
+    """Paths touched by the HEAD commit (empty for root/merge commits or an unborn branch)."""
+    parents = run_git(repo_root, "rev-list", "--parents", "-n", "1", "HEAD", allow_missing=True)
+    if not parents or len(parents.split()) != 2:
+        return []
+    raw = run_git(repo_root, "diff", "--name-only", "-z", "--no-renames", "HEAD~1", "HEAD", allow_missing=True)
+    if not raw:
+        return []
+    return sorted(
+        p for p in (os.fsdecode(x) for x in raw.split(b"\0") if x) if not _is_internal_devstatus_path(p)
+    )
+
+
+def list_changed_paths(repo_root: Path) -> List[str]:
+    """List working-tree paths that differ from HEAD (modified, added, deleted, untracked), excluding .devstatus/."""
+    raw = run_git(
+        repo_root,
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--no-renames",
+        allow_missing=True,
+    )
+    if not raw:
+        return []
+    changed: List[str] = []
+    for record in raw.split(b"\0"):
+        if len(record) < 4:
+            continue
+        rel_path = os.fsdecode(record[3:])
+        if _is_internal_devstatus_path(rel_path) or _is_ephemeral_untracked_cache(rel_path):
+            continue
+        changed.append(rel_path)
+    return sorted(set(changed))

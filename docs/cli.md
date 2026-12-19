@@ -5,6 +5,18 @@ All subcommands accept `-C <dir>` / `--cwd <dir>` before the subcommand and `--j
 2. Current Git branch name (e.g. `feat/T-01-export` -> `T-01`)
 3. Sole open task in the project
 
+## Owner-Only Operations
+
+Inside an agent session (`DEVSTATUS_AGENT=1`, or Claude Code's `CLAUDECODE=1`) these are refused with exit `2`
+(`HUMAN_ONLY_OPERATION`): `task resume`, `task reopen`, `task close --force`, `task claim/release --force`,
+`spec adopt`, `task close` while the task is `PAUSED`, and `log --limit` / `--kind WITHDRAW|REVOKE`. `rewind --yes` obeys the same pause, claim, and limit checks as an edit. Events logged from agent sessions are always
+recorded with origin `AGENT`, whatever `--actor` says. Agents need only `brief`, `log --failed/--next`, and `verify`.
+
+## JSON Output on Failure
+
+With `--json`, a failing command prints one error document: `{"ok": false, "error_code": ..., "details": {...}}`.
+`verify` puts its report in `details.report`; `ci` puts all task reports in `details.reports` (on success they are under `reports`).
+
 ## Subcommands
 
 | Command | Purpose |
@@ -22,10 +34,13 @@ All subcommands accept `-C <dir>` / `--cwd <dir>` before the subcommand and `--j
 | `devstatus spec adopt [-t TASK_ID] <FILE> [--purpose NAME] [--version VER] [--no-copy]` | Validate Markdown links/anchors and formally adopt specification version. |
 | `devstatus spec draft [-t TASK_ID] <FILE> [--purpose NAME] [--version VER]` | Record a draft specification without overriding adopted versions. |
 | `devstatus spec show [TASK_ID] [--as-of TS] [--known-at TS]` | Inspect spec adoption chain with optional bi-temporal cutoffs. |
-| `devstatus log [-t TASK_ID] [MSG] [--failed TXT] [--choice TXT] [--decision TXT] [--limit ACTION] [--next TXT]` | Append progress notes, failed attempts, working choices, or restrictions to `events.jsonl`. |
+| `devstatus log [-t TASK_ID] [MSG] [--failed TXT] [--choice TXT] [--decision TXT] [--limit ACTION] [--next TXT] [--path FILE ...]` | Append notes, failed attempts, or working choices as a new `journal/<event_id>.json`. Failed attempts record the in-scope files being worked on (uncommitted changes, else the last commit) for recall in other tasks. |
 | `devstatus verify [-t TASK_ID] [--timeout SEC] [-- CMD ...]` | Run test command with before/after file hashing and write `receipt.json`. |
 | `devstatus brief [TASK_ID] [--if-changed SHA256]` | Output ≤1,500-char (~400-token) prompt-cache-safe capsule. |
 | `devstatus handoff [TASK_ID] [--if-changed SHA256] [--unbounded]` | Output ≤32 KiB proof-carrying handoff JSON packet. |
 | `devstatus guard [-t TASK_ID] [--write PATH] [--stop] [--cc-hook]` | Enforce pause, scope, worktree claim, forged-evidence, and completion gates. |
 | `devstatus search <QUERY> [-t TASK_ID] [--limit N]` | Sub-millisecond SQLite FTS5 search across failed attempts and decisions. |
+| `devstatus diff [TASK_ID] [--stat]` | Show in-scope changes made since the last passing `verify`. |
+| `devstatus rewind [TASK_ID] [--yes]` | Restore in-scope files to the last passing `verify` (dry run without `--yes`; backs up the current state first). |
+| `devstatus ci [TASK_ID ...] [--no-run] [--all] [--allow-unpinned]` | CI gate: each committed receipt must match the checkout and its command must pass again. Tasks without `--verify-cmd` fail unless `--allow-unpinned`. Exits `2` otherwise. |
 | `devstatus history [TASK_ID] [--as-of TS] [--known-at TS]` | Inspect ordered journal events and bi-temporal projections. |

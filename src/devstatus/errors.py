@@ -65,7 +65,7 @@ class ValidationError(DevStatusError):
 
 
 class IntegrityError(DevStatusError):
-    """Tampered hash chain, truncated log against external anchor, or damaged JSON record."""
+    """Tampered hash chain, corrupted machine-local journal mirror, or damaged JSON record."""
 
     def __init__(self, code: str, message: str, *, details: Optional[Dict[str, Any]] = None) -> None:
         super().__init__(code, message, exit_code=EXIT_CORRUPTED, retryable=False, details=details)

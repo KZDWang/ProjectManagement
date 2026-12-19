@@ -4,14 +4,15 @@ from __future__ import annotations
 import json
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .atomic import digest, safe_display
+from .atomic import atomic_write_json, digest, load_json_file, safe_display
+from .errors import DevStatusError
 from .journal import TaskJournal
 from .models import HANDOFF_SCHEMA, TaskRecord, VerificationEval, WorktreeClaim
 from .specs import inspect_specs
 from .store import ProjectStore
 from .tasks import get_claims, load_task, unmet_dependencies
 from .verify import evaluate_receipt
-from .workspace import capture_workspace
+from .workspace import capture_workspace, matches_task_scope
 
 HANDOFF_BUDGET_BYTES = 32768
 BRIEF_MAX_CHARS = 1500
@@ -29,6 +30,71 @@ _BLOCKING_SPEC_CODES = frozenset(
 
 def _wire_len(obj: Any) -> int:
     return len(json.dumps(obj, separators=(",", ":"), ensure_ascii=True).encode("utf-8"))
+
+
+RELATED_FAILURE_LIMIT = 3
+_RELATED_SCAN_MAX_TASKS = 100
+
+
+def related_failures(store: ProjectStore, task: TaskRecord, *, limit: int = RELATED_FAILURE_LIMIT) -> List[Dict[str, Any]]:
+    """Recall failed attempts from OTHER tasks whose recorded files fall inside this task's scope.
+
+    Matching is structural (file paths recorded on the failure vs. this task's scope globs), so it needs no
+    embeddings and stays deterministic. Tasks without a scope get no recall: every path would match.
+    """
+    if not task.scope:
+        return []
+    repos = store.repositories
+    known = set(repos)
+    default_repo = "default" if "default" in repos else sorted(repos)[0]
+    single = list(repos) == ["default"]
+
+    def _in_scope(qualified: str) -> bool:
+        rid, rel = (default_repo, qualified)
+        if not single and ":" in qualified:
+            rid, _, rel = qualified.partition(":")
+        return matches_task_scope(rid, rel, task.scope, default_repo=default_repo, known_repos=known)
+
+    hits: List[Dict[str, Any]] = []
+    def _last_activity(tid: str) -> float:
+        stamps = [d.stat().st_mtime for d in (store.journal_dir(tid), store.journal_mirror_dir(tid)) if d.is_dir()]
+        return max(stamps, default=0.0)
+
+    # Most recently active tasks first (task IDs do not sort by age: T-100 < T-11).
+    others = sorted((t for t in store.list_task_ids() if t != task.id), key=_last_activity, reverse=True)
+    others = others[:_RELATED_SCAN_MAX_TASKS]
+    cache_path = store.runtime_dir / "recall-cache.json"
+    try:
+        cache: Dict[str, Any] = load_json_file(cache_path)[0] if cache_path.is_file() else {}
+    except DevStatusError:
+        cache = {}
+    fresh: Dict[str, Any] = {}
+    for tid in others:
+        # Key on directory state: adding, replacing, or removing event files changes a directory's mtime.
+        key = [
+            [d.stat().st_mtime_ns, sum(1 for _ in d.iterdir())] if d.is_dir() else None
+            for d in (store.journal_dir(tid), store.journal_mirror_dir(tid))
+        ]
+        entry = cache.get(tid)
+        if isinstance(entry, dict) and entry.get("key") == key and isinstance(entry.get("failed"), list):
+            failed = entry["failed"]
+        else:
+            try:
+                failed = TaskJournal(store, tid).show()["state"]["failed_attempts"]
+            except DevStatusError:
+                continue
+        fresh[tid] = {"key": key, "failed": failed}
+        for row in failed:
+            matched = [p for p in row.get("paths") or [] if _in_scope(p)]
+            if matched:
+                hits.append({**row, "task_id": tid, "matched_paths": matched[:5]})
+    if fresh != {k: cache.get(k) for k in fresh}:
+        try:
+            atomic_write_json(cache_path, fresh, pretty=False, mode=0o600)
+        except OSError:
+            pass
+    hits.sort(key=lambda h: str(h["at"]), reverse=True)
+    return hits[:limit]
 
 
 def _bound_handoff_events(packet: Dict[str, Any], budget: int = HANDOFF_BUDGET_BYTES) -> Dict[str, Any]:
@@ -272,7 +338,12 @@ def assemble_handoff(store: ProjectStore, task_id: str, *, bounded: bool = True)
             "limits": j_state["limits"],
             "pending": j_state["pending"],
             "failed_attempts": j_state["failed_attempts"],
+            "conflicts": j_state.get("conflicts", []),
         },
+        "related_failures": [
+            {k: r[k] for k in ("task_id", "id", "text", "matched_paths", "at") if k in r}
+            for r in related_failures(store, task)
+        ],
         "next_step": next_step,
         "events": j_state["history"],
     }
@@ -340,6 +411,18 @@ def render_brief(packet: Dict[str, Any], *, max_chars: int = BRIEF_MAX_CHARS) ->
     if failed:
         avoid = " | ".join(f"[{f['id']}] {safe_display(f['text'][:140])}" for f in failed[-2:])
         lines.append(f"Prior failed attempts (do not repeat): {avoid}")
+
+    related = packet.get("related_failures") or []
+    if related:
+        rel_str = " | ".join(f"[{r['task_id']}/{r['id']}] {safe_display(r['text'][:100])}" for r in related)
+        lines.append(f"Related failures in other tasks (same files): {rel_str}")
+
+    conflicts = packet.get("journal_summary", {}).get("conflicts") or []
+    if conflicts:
+        lines.append(
+            "Journal merge conflicts (ignored events): "
+            + ", ".join(f"{c['id']} ({c['code']})" for c in conflicts[:3])
+        )
 
     lines.append("Next step: " + safe_display(packet["next_step"]))
 

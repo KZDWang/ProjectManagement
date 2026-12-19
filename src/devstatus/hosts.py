@@ -3,17 +3,21 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import shutil
+import time
 from typing import Any, Dict, Iterable, List, Optional
 
 from . import EXIT_OK
-from .atomic import atomic_write_bytes, atomic_write_json, load_json_file, loads_strict
-from .errors import DevStatusError, ValidationError
-from .guard import check_stop_guard, check_write_guard
+from .atomic import atomic_write_bytes, atomic_write_json, load_json_file, loads_strict, sha256_bytes
+from .errors import BlockedError, DevStatusError, IntegrityError, ValidationError
+from .guard import check_bash_guard, check_stop_guard, check_write_guard
 from .handoff import assemble_handoff, render_brief
 from .store import ProjectStore, infer_task_id, open_store
 
 SUPPORTED_HOSTS = frozenset({"cc", "codex", "hermes"})
+CLAUDE_DENY_RULES = ("Edit(/.devstatus/**)", "Edit(/.git/devstatus/**)")
+_SESSION_STATE_TTL_SECONDS = 7 * 24 * 3600
 
 _AGENTS_BEGIN = "<!-- devstatus:begin -->"
 _AGENTS_END = "<!-- devstatus:end -->"
@@ -21,55 +25,51 @@ _AGENTS_END = "<!-- devstatus:end -->"
 _AGENTS_BLOCK = f"""{_AGENTS_BEGIN}
 ## DevStatus Task & Evidence Protocol
 
-This repository tracks task handoffs, adopted specs, and verification receipts in `.devstatus/`.
+This repository tracks task state, failed attempts, and verification receipts in `.devstatus/`.
+Agents use exactly three commands:
 
-1. **Start / Resume**: Run `devstatus brief` to inspect active task state, adopted specs, stale checks, and prior failed attempts.
-2. **Worktrees**: Before editing in a parallel worktree, run `devstatus task claim <TASK_ID>` to prevent scope collisions.
-3. **Respect Stops**: Never edit files outside the task's allowed `scope`, and stop immediately if a task is `PAUSED`.
-4. **Log Pitfalls**: Record failed approaches with `devstatus log -t <TASK_ID> --failed "<what broke>" --next "<next plan>"`.
-5. **Prove Before Done**: Never claim completion without a fresh receipt from `devstatus verify -t <TASK_ID> -- <test-command>`.
+1. `devstatus brief` — read task state, scope, stale checks, and failures to avoid before you start.
+2. `devstatus log --failed "<what broke>" --next "<next plan>"` — record an approach that did not work.
+3. `devstatus verify -- <test-command>` — run tests; only a fresh receipt counts as done.
+
+Never edit `.devstatus/` by hand, never write outside the task scope, and stop if the task is `PAUSED`.
+Owner controls (resume, spec adopt, limits, forced close) are refused inside agent sessions.
 {_AGENTS_END}
 """
 
 _HERMES_SKILL_MD = """---
 name: devstatus
-description: Manage proof-carrying coding tasks, cross-worktree claims, adopted specs, and hash-pinned test receipts via the devstatus CLI.
+description: Read task state, record failed attempts, and prove completion with hash-pinned test receipts via the devstatus CLI.
 ---
 
 # DevStatus Procedural Skill
 
-Use `devstatus` whenever working in a repository containing `.devstatus/` so handoffs across sessions and `delegate_task` subagents rely on verified file hashes rather than unverified notes.
+Use `devstatus` in any repository containing `.devstatus/`. Keep `MEMORY.md` for durable preferences;
+task-level trial outcomes belong in DevStatus, where they are committed with the code and shared with
+every later session, teammate, and `delegate_task` subagent.
 
-## Routine
+## The three commands
 
-1. **Orient (`SessionStart`)**:
+1. **Orient** before working:
    ```bash
    devstatus brief
    ```
-   Check `State` (`ACTIVE` vs `PAUSED`), `Adopted specs`, `Verification` (`MATCH` vs `STALE`), and `Prior failed attempts`.
+   Check `State` (`ACTIVE` vs `PAUSED`), `Verification` (`MATCH` vs `STALE`), the allowed scope,
+   and both `Prior failed attempts` and `Related failures in other tasks`.
 
-2. **Claim Before Parallel Subagent Work**:
-   When delegating or working in a Git worktree, claim the task atomically:
+2. **Record what did not work**, so nobody repeats it:
    ```bash
-   devstatus task claim <TASK_ID> --owner hermes
-   ```
-
-3. **Record Failed Hypotheses & Decisions**:
-   Keep `MEMORY.md` lean for durable preferences; write task-level trial outcomes to DevStatus:
-   ```bash
-   devstatus log -t <TASK_ID> --failed "Approach X failed on edge case Y" --next "Switch to Z"
-   ```
-   Search past pitfalls across tasks in <1ms:
-   ```bash
-   devstatus search "edge case keyword"
+   devstatus log --failed "Approach X failed on edge case Y" --next "Switch to Z"
    ```
 
-4. **Verify With Hash-Pinned Receipt**:
-   Before reporting completion, run tests through `devstatus verify`:
+3. **Prove before reporting done**:
    ```bash
-   devstatus verify -t <TASK_ID> -- <pytest / npm test / cargo test>
+   devstatus verify -- <pytest / npm test / cargo test>
    ```
-   If any scoped file is edited afterward, the receipt automatically becomes `STALE` and must be re-verified.
+   Editing any in-scope file afterwards makes the receipt `STALE`; `devstatus diff` shows what changed
+   since the last passing run and `devstatus rewind` restores it.
+
+Owner controls (resume, spec adopt, limits, forced close) are refused inside agent sessions.
 """
 
 
@@ -95,7 +95,8 @@ def install_claude_code_hooks(store: ProjectStore) -> Path:
 
     desired = {
         "SessionStart": ("", hook_cmd),
-        "PreToolUse": ("Edit|Write|MultiEdit|NotebookEdit", hook_cmd),
+        "UserPromptSubmit": ("", hook_cmd),
+        "PreToolUse": ("Edit|Write|MultiEdit|NotebookEdit|Bash", hook_cmd),
         "Stop": ("", hook_cmd),
     }
 
@@ -121,6 +122,24 @@ def install_claude_code_hooks(store: ProjectStore) -> Path:
             entry["matcher"] = matcher
         filtered.append(entry)
         hooks_cfg[event_name] = filtered
+
+    # Native permission rules: block Edit/Write tools (and shell redirects Claude Code checks) on evidence.
+    # A leading "/" is relative to the session's root directory, so start sessions at the repository root.
+    permissions = settings.setdefault("permissions", {})
+    if not isinstance(permissions, dict):
+        permissions = {}
+        settings["permissions"] = permissions
+    deny = permissions.get("deny")
+    deny_list: List[str] = [str(x) for x in deny] if isinstance(deny, list) else []
+    for rule in CLAUDE_DENY_RULES:
+        if rule not in deny_list:
+            deny_list.append(rule)
+    permissions["deny"] = deny_list
+
+    # Mark Claude Code sessions as agent sessions so owner-only controls are refused (see policy.py).
+    env_cfg = settings.setdefault("env", {})
+    if isinstance(env_cfg, dict):
+        env_cfg.setdefault("DEVSTATUS_AGENT", "1")
 
     atomic_write_json(settings_path, settings, pretty=True)
     return settings_path
@@ -200,8 +219,59 @@ def install_hosts(
     return installed
 
 
+def _session_state_path(store: ProjectStore, session_id: str) -> Optional[Path]:
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", session_id).strip("-.")[:100]
+    if not safe:
+        return None
+    return store.runtime_dir / "hook-sessions" / f"{safe}.json"
+
+
+def _save_session_brief(store: ProjectStore, session_id: str, task_id: str, brief: str) -> None:
+    path = _session_state_path(store, session_id)
+    if path is None:
+        return
+    atomic_write_json(
+        path,
+        {"task_id": task_id, "brief_sha256": sha256_bytes(brief.encode("utf-8")), "brief": brief},
+        pretty=False,
+        mode=0o600,
+    )
+    cutoff = time.time() - _SESSION_STATE_TTL_SECONDS
+    for old in path.parent.glob("*.json"):
+        try:
+            if old.stat().st_mtime < cutoff:
+                old.unlink()
+        except OSError:
+            pass
+
+
+def _brief_update(store: ProjectStore, session_id: str, task_id: str, brief: str) -> Optional[str]:
+    """Return text to inject before a prompt only when the task brief changed since this session last saw it."""
+    path = _session_state_path(store, session_id)
+    last: Dict[str, Any] = {}
+    if path is not None and path.is_file():
+        try:
+            last, _ = load_json_file(path)
+        except DevStatusError:
+            last = {}
+    if last.get("task_id") == task_id and last.get("brief_sha256") == sha256_bytes(brief.encode("utf-8")):
+        return None
+    _save_session_brief(store, session_id, task_id, brief)
+    if last.get("task_id") != task_id or not isinstance(last.get("brief"), str):
+        return brief
+    old_lines = last["brief"].splitlines()
+    new_lines = brief.splitlines()
+    changed = [line for line in new_lines if line not in set(old_lines)]
+    cleared = [line for line in old_lines if line not in set(new_lines)]
+    if not changed and not cleared:
+        return None
+    out = ["[DevStatus] Task state changed since your last prompt:", *changed]
+    out += [f"No longer true: {line}" for line in cleared if not any(line.split(":", 1)[0] == c.split(":", 1)[0] for c in changed)]
+    return "\n".join(out)
+
+
 def handle_claude_code_hook(store_dir: Path, raw_stdin: str, *, as_json: bool = False) -> int:
-    """Handle Claude Code lifecycle hook JSON payload (SessionStart, PreToolUse, Stop)."""
+    """Handle Claude Code lifecycle hook JSON payload (SessionStart, UserPromptSubmit, PreToolUse, Stop)."""
     raw = raw_stdin.strip()
     try:
         raw_payload: Any = loads_strict(raw) if raw else {}
@@ -224,9 +294,41 @@ def handle_claude_code_hook(store_dir: Path, raw_stdin: str, *, as_json: bool = 
     except ValidationError:
         task_id = None
 
+    session_id = str(payload.get("session_id") or "")
+
+    try:
+        return _dispatch_hook(store, event_name, payload, task_id, hook_cwd, session_id, as_json)
+    except IntegrityError as exc:
+        if event_name in ("PreToolUse", "Stop"):
+            # Exit codes other than 2 are non-blocking for Claude Code: a damaged journal must not switch guards off.
+            raise BlockedError(
+                "JOURNAL_INTEGRITY_BLOCKED",
+                f"DevStatus state is damaged ({exc.code}: {exc.message}); ask the owner to inspect it.",
+            ) from exc
+        raise
+
+
+def _dispatch_hook(
+    store: ProjectStore,
+    event_name: str,
+    payload: Dict[str, Any],
+    task_id: Optional[str],
+    hook_cwd: Path,
+    session_id: str,
+    as_json: bool,
+) -> int:
     if event_name == "SessionStart":
         if task_id is not None:
-            print(render_brief(assemble_handoff(store, task_id)))
+            brief = render_brief(assemble_handoff(store, task_id))
+            print(brief)
+            _save_session_brief(store, session_id, task_id, brief)
+        return EXIT_OK
+
+    if event_name == "UserPromptSubmit":
+        if task_id is not None:
+            update = _brief_update(store, session_id, task_id, render_brief(assemble_handoff(store, task_id)))
+            if update:
+                print(update)
         return EXIT_OK
 
     if event_name == "PreToolUse":
@@ -238,6 +340,10 @@ def handle_claude_code_hook(store_dir: Path, raw_stdin: str, *, as_json: bool = 
                 res = check_write_guard(store, task_id, file_path, base_dir=hook_cwd)
                 if as_json:
                     print(json.dumps(res, separators=(",", ":"), ensure_ascii=False))
+        elif tool_name == "Bash" and isinstance(tool_input, dict) and isinstance(tool_input.get("command"), str):
+            res = check_bash_guard(store, tool_input["command"])
+            if as_json:
+                print(json.dumps(res, separators=(",", ":"), ensure_ascii=False))
         return EXIT_OK
 
     if event_name == "Stop":

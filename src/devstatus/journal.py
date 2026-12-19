@@ -1,13 +1,14 @@
-"""Decoupled append-only JSONL task journal with periodic snapshots, external head anchor, and bi-temporal replay."""
+"""Git-tracked per-event task journal with a machine-local mirror, hybrid-logical-clock ordering, and bi-temporal replay."""
 from __future__ import annotations
 
 import copy
-import secrets
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .atomic import (
-    append_jsonl_line,
+    atomic_write_bytes,
     atomic_write_json,
+    canonical_bytes,
     digest,
     file_lock,
     load_json_file,
@@ -17,427 +18,216 @@ from .atomic import (
     sha256_bytes,
     validate_id,
     validate_sha256,
-    visible_text,
 )
 from .cache import StateCache
-from .errors import BlockedError, IntegrityError, RetryableError, ValidationError
+from .errors import DevStatusError, IntegrityError, RetryableError, ValidationError
+from .git_ops import git_blob_sha1, head_tree_blobs
+from .journal_replay import (
+    EVENT_KINDS,
+    HUMAN_ONLY_EVENT_KINDS,
+    JOURNAL_SCHEMA,
+    MAX_EVENT_PATHS,
+    ORIGINS,
+    SNAPSHOT_INTERVAL,
+    _apply_event_to_acc,
+    _empty_accumulator,
+    _finalize_view,
+    validate_event_item,
+)
 from .store import ProjectStore
 
-JOURNAL_SCHEMA = "devstatus-work/2"
-SNAPSHOT_INTERVAL = 50
-
-EVENT_KINDS = frozenset(
-    {
-        "NOTE",
-        "CHOOSE",
-        "DECIDE",
-        "LIMIT",
-        "ATTEMPT",
-        "START",
-        "RESULT",
-        "CHECK",
-        "WITHDRAW",
-        "UNDO",
-        "REVOKE",
-    }
-)
-OUTCOME_KINDS = {
-    "ATTEMPT": frozenset({"PASS", "FAIL", "FAILED", "INTERRUPTED", "TRIED"}),
-    "CHECK": frozenset({"PASS", "FAIL", "BLOCKED", "NOT_RUN"}),
-    "RESULT": frozenset({"PASS", "FAIL", "FAILED", "BLOCKED", "INTERRUPTED", "NOT_RUN"}),
-}
-ORIGINS = frozenset({"HUMAN", "AGENT", "TOOL", "HOOK"})
+__all__ = ["EVENT_KINDS", "JOURNAL_SCHEMA", "MAX_EVENT_PATHS", "ORIGINS", "SNAPSHOT_INTERVAL", "TaskJournal", "validate_event_item"]
 
 
-def validate_event_item(item: Dict[str, Any]) -> Dict[str, Any]:
-    if not isinstance(item, dict):
-        raise ValidationError("INVALID_EVENT", "Journal event item must be a JSON object.")
-    kind = str(item.get("kind", "")).upper()
-    if kind not in EVENT_KINDS:
-        raise ValidationError("INVALID_EVENT_KIND", f"Unsupported event kind '{kind}'.")
-
-    ev_id = validate_id(str(item.get("id") or f"{kind.lower()}-{secrets.token_hex(6)}"), "event_id")
-    obj = validate_id(str(item.get("object") or "task"), "object")
-    actor = validate_id(str(item.get("actor") or "agent"), "actor")
-    text = str(item.get("text", "")).strip()
-    if not visible_text(text):
-        raise ValidationError("EMPTY_EVENT_TEXT", "Event 'text' must be non-empty visible text.")
-
-    normalized: Dict[str, Any] = {
-        "id": ev_id,
-        "kind": kind,
-        "object": obj,
-        "actor": actor,
-        "text": text,
-    }
-
-    if kind in ("WITHDRAW", "UNDO", "RESULT", "REVOKE"):
-        ref = item.get("ref")
-        if not ref:
-            raise ValidationError("MISSING_EVENT_REF", f"Event kind '{kind}' requires a target 'ref' event ID.")
-        normalized["ref"] = validate_id(str(ref), "ref")
-
-    if kind in OUTCOME_KINDS:
-        outcome = str(item.get("outcome", "")).upper()
-        if outcome not in OUTCOME_KINDS[kind]:
-            raise ValidationError(
-                "INVALID_EVENT_OUTCOME",
-                f"Outcome '{outcome}' invalid for {kind}; expected one of {sorted(OUTCOME_KINDS[kind])}.",
-            )
-        normalized["outcome"] = outcome
-
-    if "evidence" in item and item["evidence"] is not None:
-        normalized["evidence"] = str(item["evidence"])
-    if "input" in item and item["input"] is not None:
-        normalized["input"] = str(item["input"])
-    elif kind == "START":
-        normalized["input"] = text
-    if "action" in item and item["action"] is not None:
-        normalized["action"] = validate_id(str(item["action"]).lower(), "action")
-    if "next_step" in item and item["next_step"] is not None and visible_text(str(item["next_step"])):
-        normalized["next_step"] = str(item["next_step"]).strip()
-    for ts_field in ("effective_at", "until"):
-        if ts_field in item and item[ts_field] is not None:
-            parse_timestamp(str(item[ts_field]))
-            normalized[ts_field] = str(item[ts_field])
-    if "effective_at" in normalized and "until" in normalized:
-        if parse_timestamp(normalized["until"]) <= parse_timestamp(normalized["effective_at"]):
-            raise ValidationError("INVALID_INTERVAL", "Event 'until' must be strictly after 'effective_at'.")
-
-    return normalized
+def _timestamp_to_us(value: str) -> int:
+    """Convert an ISO timestamp to integer microseconds since the epoch (keeps the fractional part)."""
+    instant, digits = parse_timestamp(value)
+    return int(instant.timestamp()) * 1_000_000 + int((digits + "000000")[:6])
 
 
-def _empty_accumulator() -> Dict[str, Any]:
-    return {
-        "choices": {},
-        "decisions": {},
-        "limits": {},
-        "attempts": {},
-        "removed": {},
-        "scheduled": {},
-        "has_future": False,
-        "rows": {},
-        "order": [],
-        "seen_ids": [],
-        "latest_next_step": None,
-    }
+def _branch_specific(env: Dict[str, Any], branch: Optional[str]) -> bool:
+    """CHOOSE/DECIDE recorded on a different branch are working notes for that branch only."""
+    return env["item"]["kind"] in ("CHOOSE", "DECIDE") and env.get("branch") not in (None, branch)
 
 
-def _apply_event_to_acc(
-    acc: Dict[str, Any],
-    envelope: Dict[str, Any],
-    *,
-    when_key: Tuple[Any, str],
-    known_key: Optional[Tuple[Any, str]],
-) -> None:
-    recorded_key = parse_timestamp(envelope["at"])
-    if known_key is not None and recorded_key > known_key:
-        return
-
-    item = envelope["item"]
-    ev_id = item["id"]
-    canon_id = ev_id.casefold()
-    if canon_id in acc["seen_ids"]:
-        raise IntegrityError("DUPLICATE_EVENT_ID", f"Duplicate event ID '{ev_id}' in journal.")
-    acc["seen_ids"].append(canon_id)
-
-    kind = item["kind"]
-    obj = item["object"]
-    eff_str = item.get("effective_at", envelope["at"])
-    eff_key = parse_timestamp(eff_str)
-    until_str = item.get("until")
-
-    if eff_key > when_key:
-        # Mark accumulator as containing future-effective events so snapshot replay never drops them!
-        acc["has_future"] = True
-        if kind in ("LIMIT", "DECIDE"):
-            acc["scheduled"][ev_id] = {
-                "id": ev_id,
-                "kind": kind,
-                "object": obj,
-                "action": item.get("action", "all"),
-                "effective_at": eff_str,
-            }
-        return
-
-    slot = f"{obj}:{item['action']}" if (kind == "LIMIT" and "action" in item) else obj
-
-    if kind == "CHOOSE":
-        acc["choices"][slot] = ev_id
-    elif kind == "DECIDE":
-        acc["decisions"][slot] = ev_id
-    elif kind == "LIMIT":
-        prior_lim_id = acc["limits"].get(slot)
-        if prior_lim_id and prior_lim_id in acc["rows"]:
-            prior_lim = acc["rows"][prior_lim_id]
-            prior_until = prior_lim.get("until")
-            # A permanent or still-active limit cannot be silently replaced by an expiring limit without WITHDRAW
-            if not prior_until or parse_timestamp(prior_until) > eff_key:
-                raise ValidationError(
-                    "ACTIVE_LIMIT_EXISTS",
-                    f"Active limit '{prior_lim_id}' already governs '{slot}'; WITHDRAW it before setting a new limit.",
-                )
-        acc["limits"][slot] = ev_id
-    elif kind in ("WITHDRAW", "UNDO"):
-        ref = item["ref"]
-        if ref not in acc["rows"] and ref not in acc["scheduled"]:
-            raise ValidationError("UNKNOWN_EVENT_REF", f"Cannot {kind.lower()} unknown event '{ref}'.")
-        if ref in acc["scheduled"]:
-            if kind == "UNDO":
-                raise ValidationError("WRONG_UNDO_TARGET", "UNDO only applies to CHOOSE events.")
-            del acc["scheduled"][ref]
-            acc["removed"][ref] = ev_id
-        else:
-            target_row = acc["rows"][ref]
-            pk = target_row["kind"]
-            if kind == "UNDO" and pk != "CHOOSE":
-                raise ValidationError("WRONG_UNDO_TARGET", "UNDO only applies to CHOOSE events.")
-            if kind == "WITHDRAW" and pk not in ("DECIDE", "LIMIT"):
-                raise ValidationError("WRONG_WITHDRAW_TARGET", "WITHDRAW only applies to DECIDE or LIMIT events.")
-            group_name = {"CHOOSE": "choices", "DECIDE": "decisions", "LIMIT": "limits"}[pk]
-            t_slot = (
-                f"{target_row['object']}:{target_row['action']}"
-                if (pk == "LIMIT" and "action" in target_row)
-                else target_row["object"]
-            )
-            if acc[group_name].get(t_slot) == ref:
-                del acc[group_name][t_slot]
-            acc["removed"][ref] = ev_id
-    elif kind == "REVOKE":
-        ref = item["ref"]
-        if ref not in acc["rows"]:
-            raise ValidationError("UNKNOWN_EVENT_REF", f"Cannot revoke unknown event '{ref}'.")
-        target_row = acc["rows"][ref]
-        if target_row["kind"] in ("LIMIT", "WITHDRAW", "REVOKE"):
-            raise ValidationError(
-                "CANNOT_REVOKE_CONTROL",
-                f"REVOKE redacts sensitive work data and cannot lift {target_row['kind']} controls; use WITHDRAW.",
-            )
-        # Release any unresolved START attempt so future STARTs on the same object do not deadlock
-        if ref in acc["attempts"] and acc["attempts"][ref]["result"] is None:
-            acc["attempts"][ref]["result"] = ev_id
-            acc["attempts"][ref]["outcome"] = "REVOKED"
-        if target_row.get("next_step") and acc["latest_next_step"] == target_row.get("next_step"):
-            acc["latest_next_step"] = None
-    elif kind == "START":
-        action = item.get("action", "work")
-        for _lim_slot, lim_id in list(acc["limits"].items()):
-            lim_row = acc["rows"][lim_id]
-            if lim_row["object"] in ("task", obj) and lim_row.get("action", "all") in ("all", action):
-                lim_until = lim_row.get("until")
-                if not lim_until or parse_timestamp(lim_until) > eff_key:
-                    raise BlockedError(
-                        "ATTEMPT_RESTRICTED",
-                        f"Cannot start '{action}' on '{obj}': restricted by active limit '{lim_id}' ({lim_row['text']}).",
-                    )
-        for pend_id, att in acc["attempts"].items():
-            if att["result"] is None and att["object"] == obj:
-                raise BlockedError(
-                    "UNRESOLVED_ATTEMPT",
-                    f"Unresolved attempt '{pend_id}' already in progress on '{obj}'. Record its RESULT first.",
-                )
-        acc["attempts"][ev_id] = {
-            "id": ev_id,
-            "object": obj,
-            "action": action,
-            "started_at": envelope["at"],
-            "workspace_sha256": envelope.get("workspace_sha256"),
-            "result": None,
-            "outcome": None,
-        }
-    elif kind == "RESULT":
-        ref = item["ref"]
-        att = acc["attempts"].get(ref)
-        if not att or att["result"] is not None:
-            raise ValidationError("UNKNOWN_ATTEMPT_REF", f"RESULT references unknown or already resolved attempt '{ref}'.")
-        att["result"] = ev_id
-        att["outcome"] = item["outcome"]
-
-    if item.get("next_step"):
-        acc["latest_next_step"] = item["next_step"]
-
-    row = {
-        **item,
-        "n": envelope["n"],
-        "at": envelope["at"],
-        "effective_at": eff_str,
-        "until": until_str,
-        "origin": envelope["origin"],
-        "workspace_sha256": envelope.get("workspace_sha256"),
-        "sha256": envelope["sha256"],
-    }
-    acc["rows"][ev_id] = row
-    acc["order"].append(ev_id)
-
-
-def _finalize_view(
-    acc: Dict[str, Any],
-    all_events: List[Dict[str, Any]],
-    *,
-    when_key: Tuple[Any, str],
-    current_workspace_sha256: Optional[str] = None,
-) -> Dict[str, Any]:
-    revoked: Set[str] = {
-        e["item"]["ref"]
-        for e in all_events
-        if e["item"].get("kind") == "REVOKE" and "ref" in e["item"]
-    }
-
-    history: List[Dict[str, Any]] = []
-    choices = dict(acc["choices"])
-    decisions = dict(acc["decisions"])
-    limits = dict(acc["limits"])
-
-    for ev_id in acc["order"]:
-        row = dict(acc["rows"][ev_id])
-        until_str = row.get("until")
-        expired = until_str is not None and parse_timestamp(until_str) <= when_key
-        is_revoked = ev_id in revoked or row.get("ref") in revoked
-        withdrawn_by = acc["removed"].get(ev_id)
-
-        active = not expired and not is_revoked and withdrawn_by is None
-        if row["kind"] == "CHOOSE" and choices.get(row["object"]) != ev_id:
-            active = False
-        if row["kind"] == "DECIDE" and decisions.get(row["object"]) != ev_id:
-            active = False
-        if row["kind"] == "LIMIT":
-            slot = f"{row['object']}:{row['action']}" if "action" in row else row["object"]
-            if limits.get(slot) != ev_id:
-                active = False
-
-        applicability = "MATCH"
-        if is_revoked:
-            applicability = "REVOKED"
-            for secret_field in ("text", "evidence", "input", "next_step"):
-                row.pop(secret_field, None)
-            row["text"] = "[REDACTED BY REVOKE]"
-        elif expired:
-            applicability = "EXPIRED"
-        elif (
-            current_workspace_sha256
-            and row.get("workspace_sha256")
-            and row["workspace_sha256"] != current_workspace_sha256
-        ):
-            applicability = "STALE"
-
-        if withdrawn_by:
-            row["withdrawn_by"] = withdrawn_by
-        row["active"] = active
-        row["applicability"] = applicability
-        history.append(row)
-
-    by_id = {r["id"]: r for r in history}
-    for group in (choices, decisions):
-        for k, eid in list(group.items()):
-            if not by_id.get(eid, {}).get("active"):
-                del group[k]
-    for k, eid in list(limits.items()):
-        r = by_id.get(eid, {})
-        if r.get("applicability") == "EXPIRED" or eid in acc["removed"]:
-            del limits[k]
-
-    pending = [
-        att_id
-        for att_id, att in acc["attempts"].items()
-        if att["result"] is None and att_id not in revoked
-    ]
-    failed_attempts = [
-        r
-        for r in history
-        if r["active"]
-        and r["kind"] in ("ATTEMPT", "RESULT", "CHECK")
-        and r.get("outcome") in ("FAIL", "FAILED", "BLOCKED", "INTERRUPTED")
-    ]
-
-    # Recompute latest_next_step from remaining non-revoked rows
-    latest_next: Optional[str] = None
-    for r in history:
-        if r["applicability"] != "REVOKED" and r.get("next_step"):
-            latest_next = r["next_step"]
-
-    return {
-        "choices": choices,
-        "decisions": decisions,
-        "limits": limits,
-        "attempts": copy.deepcopy(acc["attempts"]),
-        "pending": pending,
-        "scheduled": copy.deepcopy(acc["scheduled"]),
-        "failed_attempts": [
-            {
-                "id": r["id"],
-                "kind": r["kind"],
-                "object": r["object"],
-                "outcome": r.get("outcome"),
-                "text": r["text"],
-                "evidence": r.get("evidence"),
-                "applicability": r["applicability"],
-                "at": r["at"],
-            }
-            for r in failed_attempts[-10:]
-        ],
-        "latest_next_step": latest_next,
-        "history": history,
-    }
+def _event_bytes(envelope: Dict[str, Any]) -> bytes:
+    return canonical_bytes(envelope) + b"\n"
 
 
 class TaskJournal:
-    """Append-only JSONL hash-chained task journal decoupled from workspace full scans."""
+    """Git-tracked task journal stored as one immutable file per event.
+
+    * `.devstatus/tasks/<ID>/journal/<event_id>.json` is committed with the code. Distinct events never share a
+      file, so merges (including squash merges) never conflict, and failed attempts follow the task across
+      branches, teammates, and cloud agents.
+    * `<git-common-dir>/devstatus/journal-events/<ID>/` mirrors every event written on this machine. Reads take
+      the union of checkout and mirror, so sibling worktrees see each other's events before anything is
+      committed, a checkout of an older branch never hides a LIMIT, and an edited or deleted copy of a local
+      event is restored from the mirror (and reported) instead of silently changing history.
+    * Events are ordered by a hybrid logical clock (`hlc`); `at` stays the writer's real wall-clock time, so a
+      teammate's skewed clock cannot future-date local events.
+    """
 
     def __init__(self, store: ProjectStore, task_id: str) -> None:
         self.store = store
         self.task_id = validate_id(task_id, "task_id")
         self.folder = store.journal_dir(self.task_id)
-        self.events_path = self.folder / "events.jsonl"
-        self.snapshot_path = self.folder / "snapshot.json"
-        self.lock_path = self.folder / "journal.lock"
-        self.anchor_path = store.anchor_file(self.task_id)
+        self.mirror = store.journal_mirror_dir(self.task_id)
+        self.writer = store.journal_writer_id
+        self.snapshot_path = store.journal_cache_dir(self.task_id) / "snapshot.json"
+        self.lock_path = store.runtime_dir / "locks" / f"journal-{self.task_id}.lock"
+        self.legacy_events_path = store.legacy_journal_dir(self.task_id) / "events.jsonl"
 
-    def _read_verified_events(self) -> List[Dict[str, Any]]:
-        if not self.events_path.is_file():
-            if self.anchor_path.is_file():
-                anchor, _ = load_json_file(self.anchor_path)
-                if anchor.get("count", 0) > 0:
-                    raise IntegrityError(
-                        "JOURNAL_DELETED",
-                        f"Journal events.jsonl for '{self.task_id}' is missing while external anchor expects {anchor['count']} events.",
-                    )
-            return []
+    # -- storage ---------------------------------------------------------------------------
 
-        raw_lines = [ln for ln in self.events_path.read_bytes().splitlines() if ln.strip()]
-        events: List[Dict[str, Any]] = []
-        prev_sha: Optional[str] = None
+    def _parse_event_file(self, path: Path, raw: bytes) -> Dict[str, Any]:
+        env = loads_strict(raw)
+        item = env.get("item") if isinstance(env, dict) else None
+        if (
+            not isinstance(env, dict)
+            or env.get("schema") != JOURNAL_SCHEMA
+            or env.get("task_id") != self.task_id
+            or not isinstance(item, dict)
+            or item.get("id") != path.stem
+            or env.get("origin") not in ORIGINS
+            or type(env.get("hlc")) is not int
+            or env["hlc"] < 0
+        ):
+            raise IntegrityError("INVALID_EVENT_FILE", f"Journal event file {path.name} is malformed for '{self.task_id}'.")
+        parse_timestamp(str(env.get("at")))
+        return {**env, "sha256": sha256_bytes(raw.rstrip(b"\n"))}
 
+    def _load_dir(self, folder: Path) -> Dict[str, Tuple[Path, bytes]]:
+        if not folder.is_dir():
+            return {}
+        return {p.stem: (p, p.read_bytes()) for p in folder.iterdir() if p.suffix == ".json" and p.is_file()}
+
+    def _read_verified_events(self) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]]]:
+        """Union of this checkout's event files and the machine-local mirror, ordered by hybrid logical clock."""
+        warnings: List[Dict[str, str]] = []
+        merged: Dict[str, Dict[str, Any]] = {}
+        mirror_raw: Dict[str, bytes] = {}
+        for ev_id, (path, raw) in self._load_dir(self.mirror).items():
+            merged[ev_id] = self._parse_event_file(path, raw)  # mirror is protected local state: corruption is fatal
+            mirror_raw[ev_id] = raw
+        committed: Optional[Dict[str, str]] = None
+        for ev_id, (path, raw) in self._load_dir(self.folder).items():
+            if ev_id in mirror_raw:
+                if raw != mirror_raw[ev_id]:
+                    warnings.append({"id": ev_id, "code": "EDITED_COPY_RESTORED"})
+                continue
+            try:
+                env = self._parse_event_file(path, raw)
+            except IntegrityError as exc:
+                warnings.append({"id": ev_id, "code": exc.code})
+                continue
+            if env["item"]["kind"] in HUMAN_ONLY_EVENT_KINDS:
+                # Owner controls not written on this machine count only once committed: a file dropped into the
+                # checkout (e.g. via `git apply`) must not lift a LIMIT.
+                if committed is None:
+                    committed = self._committed_blobs()
+                if committed.get(path.name) != git_blob_sha1(raw):
+                    warnings.append({"id": ev_id, "code": "UNCOMMITTED_OWNER_EVENT_IGNORED"})
+                    continue
+            merged[ev_id] = env
+        branch = self.store.current_branch
+        for ev_id in [k for k, e in merged.items() if k not in self._checkout_ids() and _branch_specific(e, branch)]:
+            # Working choices/decisions from another branch (possibly deleted) stay local and are not applied.
+            del merged[ev_id]
+        events = sorted(merged.values(), key=lambda e: (e["hlc"], e["item"]["id"]))
+        for n, env in enumerate(events, 1):
+            env["n"] = n
+        return events, warnings
+
+    def _checkout_ids(self) -> Set[str]:
+        if not self.folder.is_dir():
+            return set()
+        return {p.stem for p in self.folder.iterdir() if p.suffix == ".json"}
+
+    def _committed_blobs(self) -> Dict[str, str]:
+        info = self.store.git_info
+        if info is None:
+            return {}
+        try:
+            rel = self.folder.relative_to(info.toplevel).as_posix()
+        except ValueError:
+            return {}
+        return head_tree_blobs(info.toplevel, rel)
+
+    def _write_event(self, envelope: Dict[str, Any]) -> bytes:
+        raw = _event_bytes(envelope)
+        name = f"{envelope['item']['id']}.json"
+        atomic_write_bytes(self.folder / name, raw, mode=0o644)
+        atomic_write_bytes(self.mirror / name, raw, mode=0o600)
+        return raw
+
+    def _sync_own_copies(self, events: List[Dict[str, Any]]) -> None:
+        """Rewrite this worktree's own events in the checkout from the mirror if they were deleted or edited.
+
+        Only events recorded on the current branch (or before branches were recorded) are written back, so
+        notes from a deleted spike branch are not copied into main.
+        """
+        branch = self.store.current_branch
+        for env in events:
+            if env.get("writer") != self.writer or env.get("branch") not in (None, branch):
+                continue
+            name = f"{env['item']['id']}.json"
+            mirror_copy = self.mirror / name
+            if not mirror_copy.is_file():
+                continue
+            data = mirror_copy.read_bytes()
+            target = self.folder / name
+            if not target.is_file() or target.read_bytes() != data:
+                atomic_write_bytes(target, data, mode=0o644)
+
+    def _scrub_revoked(self, events: List[Dict[str, Any]], target_id: str) -> bool:
+        """Replace the revoked event's stored copies with a redacted stub so the text is not committed."""
+        target = next((e for e in events if e["item"]["id"] == target_id), None)
+        if target is None:
+            return False
+        item = {
+            k: v for k, v in target["item"].items() if k in ("id", "kind", "object", "actor", "ref", "outcome", "action")
+        }
+        item.update(text="[REDACTED BY REVOKE]", redacted=True)
+        stub = {k: v for k, v in target.items() if k not in ("n", "sha256")}
+        stub["item"] = item
+        raw = _event_bytes(stub)
+        name = f"{target_id}.json"
+        atomic_write_bytes(self.mirror / name, raw, mode=0o600)
+        if (self.folder / name).is_file() or target.get("writer") == self.writer:
+            atomic_write_bytes(self.folder / name, raw, mode=0o644)
+        return True
+
+    def _migrate_legacy_journal(self) -> None:
+        """Convert a pre-0.3 machine-local events.jsonl into per-event files. Idempotent if interrupted."""
+        if not self.legacy_events_path.is_file():
+            return
+        raw_lines = [ln for ln in self.legacy_events_path.read_bytes().splitlines() if ln.strip()]
+        prev_hlc = -1
         for idx, raw_line in enumerate(raw_lines, 1):
-            env = loads_strict(raw_line)
-            if not isinstance(env, dict) or env.get("schema") != JOURNAL_SCHEMA:
-                raise IntegrityError("INVALID_JOURNAL_SCHEMA", f"Invalid journal line #{idx} schema.")
-            if env.get("task_id") != self.task_id or env.get("n") != idx or env.get("previous") != prev_sha:
-                raise IntegrityError(
-                    "BROKEN_JOURNAL_CHAIN",
-                    f"Hash chain broken at event #{idx} in task '{self.task_id}'.",
-                )
-            if env.get("origin") not in ORIGINS:
-                raise IntegrityError("INVALID_JOURNAL_ORIGIN", f"Unknown event origin at #{idx}.")
-            line_sha = sha256_bytes(raw_line)
-            events.append({**env, "sha256": line_sha})
-            prev_sha = line_sha
+            old = loads_strict(raw_line)
+            if not isinstance(old, dict) or not isinstance(old.get("item"), dict) or not isinstance(old.get("at"), str):
+                raise IntegrityError("INVALID_LEGACY_JOURNAL", f"Cannot migrate legacy journal line #{idx}.")
+            prev_hlc = max(prev_hlc + 1, _timestamp_to_us(old["at"]) * 1000)
+            env = {
+                "schema": JOURNAL_SCHEMA,
+                "task_id": self.task_id,
+                # Fixed writer keeps the converted bytes identical whichever worktree resumes an interrupted run.
+                "writer": "w-legacy",
+                "hlc": prev_hlc,
+                "at": old["at"],
+                "origin": old.get("origin", "AGENT"),
+                "workspace_sha256": old.get("workspace_sha256"),
+                "item": validate_event_item(old["item"]),
+            }
+            self._write_event(env)
+        self.legacy_events_path.rename(self.legacy_events_path.with_name("events.jsonl.migrated"))
 
-        if self.anchor_path.is_file():
-            anchor, _ = load_json_file(self.anchor_path)
-            a_count = anchor.get("count", 0)
-            a_head = anchor.get("head")
-            if not isinstance(a_count, int) or a_count > len(events):
-                raise IntegrityError(
-                    "JOURNAL_TRUNCATED",
-                    f"Journal for '{self.task_id}' has {len(events)} events, fewer than anchored count {a_count}.",
-                )
-            if a_count > 0 and events[a_count - 1]["sha256"] != a_head:
-                raise IntegrityError(
-                    "JOURNAL_TAMPERED",
-                    f"Journal for '{self.task_id}' disagrees with external head anchor at #{a_count}.",
-                )
+    # -- replay ----------------------------------------------------------------------------
 
-        return events
+    @staticmethod
+    def _prefix_digest(events: List[Dict[str, Any]], count: int) -> str:
+        return digest([e["sha256"] for e in events[:count]])
 
     def _replay_with_snapshot(
         self,
@@ -458,23 +248,27 @@ class TaskJournal:
             try:
                 snap, _ = load_json_file(self.snapshot_path)
                 s_count = snap.get("count")
-                s_head = snap.get("head")
-                has_future_in_prefix = snap.get("has_scheduled", False)
                 if (
                     isinstance(s_count, int)
                     and 0 < s_count <= len(events)
-                    and events[s_count - 1]["sha256"] == s_head
-                    and not has_future_in_prefix
+                    and snap.get("prefix_digest") == self._prefix_digest(events, s_count)
+                    and not snap.get("has_scheduled", False)
                     and isinstance(snap.get("accumulator"), dict)
                 ):
                     acc = copy.deepcopy(snap["accumulator"])
+                    acc.setdefault("conflicts", [])
                     start_idx = s_count
             except IntegrityError:
                 acc = _empty_accumulator()
                 start_idx = 0
 
         for ev in events[start_idx:]:
-            _apply_event_to_acc(acc, ev, when_key=when_key, known_key=known_key)
+            try:
+                _apply_event_to_acc(acc, ev, when_key=when_key, known_key=known_key)
+            except DevStatusError as exc:
+                # Events from different machines can clash after a merge (e.g. two parallel STARTs).
+                # Keep the journal readable and surface the clash instead of failing every read.
+                acc["conflicts"].append({"id": ev["item"]["id"], "writer": str(ev.get("writer")), "code": exc.code})
 
         state = _finalize_view(
             acc,
@@ -492,7 +286,26 @@ class TaskJournal:
             "pending": state["pending"],
             "count": len(state["history"]),
         }
-        return digest(["cursor/2", self.task_id, head, stable_projection])
+        return digest(["cursor/3", self.task_id, head, stable_projection])
+
+    def _view(
+        self,
+        events: List[Dict[str, Any]],
+        state: Dict[str, Any],
+        warnings: List[Dict[str, str]],
+        **extra: Any,
+    ) -> Dict[str, Any]:
+        head = events[-1]["sha256"] if events else None
+        state["integrity_warnings"] = warnings
+        return {
+            "schema": JOURNAL_SCHEMA,
+            "task_id": self.task_id,
+            "count": len(events),
+            "head": head,
+            "cursor": self._compute_cursor(head, state),
+            **extra,
+            "state": state,
+        }
 
     def show(
         self,
@@ -501,39 +314,24 @@ class TaskJournal:
         known_at: Optional[str] = None,
         current_workspace_sha256: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if not self.folder.exists():
-            empty_state = _finalize_view(_empty_accumulator(), [], when_key=parse_timestamp(as_of or now_utc_iso()))
-            return {
-                "schema": JOURNAL_SCHEMA,
-                "task_id": self.task_id,
-                "count": 0,
-                "head": None,
-                "cursor": self._compute_cursor(None, empty_state),
-                "state": empty_state,
-            }
+        if self.legacy_events_path.is_file():
+            with file_lock(self.lock_path, exclusive=True):
+                self._migrate_legacy_journal()
 
         with file_lock(self.lock_path, exclusive=False):
-            events = self._read_verified_events()
+            events, warnings = self._read_verified_events()
             state, _ = self._replay_with_snapshot(
                 events,
                 as_of=as_of,
                 known_at=known_at,
                 current_workspace_sha256=current_workspace_sha256,
             )
-            head = events[-1]["sha256"] if events else None
 
         if events and as_of is None and known_at is None:
             with StateCache(self.store.cache_db) as cache:
                 cache.sync_journal_events(self.task_id, events)
 
-        return {
-            "schema": JOURNAL_SCHEMA,
-            "task_id": self.task_id,
-            "count": len(events),
-            "head": head,
-            "cursor": self._compute_cursor(head, state),
-            "state": state,
-        }
+        return self._view(events, state, warnings)
 
     def append(
         self,
@@ -544,41 +342,29 @@ class TaskJournal:
         workspace_sha256: Optional[str] = None,
         force_snapshot: bool = False,
     ) -> Dict[str, Any]:
-        """Validate and append an event atomically; optional cursor enforces optimistic concurrency on the journal."""
+        """Validate and append one event file; an optional cursor enforces optimistic concurrency."""
         if origin not in ORIGINS:
             raise ValidationError("INVALID_ORIGIN", f"Origin must be one of {sorted(ORIGINS)}.")
         if workspace_sha256 is not None:
             validate_sha256(workspace_sha256, "workspace_sha256")
         normalized = validate_event_item(item)
 
-        self.folder.mkdir(parents=True, exist_ok=True)
         with file_lock(self.lock_path, exclusive=True):
-            events = self._read_verified_events()
+            self._migrate_legacy_journal()
+            events, warnings = self._read_verified_events()
 
             for existing in events:
                 if existing["item"]["id"].casefold() == normalized["id"].casefold():
                     if existing["item"] == normalized and existing["origin"] == origin:
                         state, _ = self._replay_with_snapshot(events, current_workspace_sha256=workspace_sha256)
-                        head = events[-1]["sha256"]
-                        return {
-                            "schema": JOURNAL_SCHEMA,
-                            "task_id": self.task_id,
-                            "count": len(events),
-                            "head": head,
-                            "cursor": self._compute_cursor(head, state),
-                            "write": "ALREADY_RECORDED",
-                            "event": existing,
-                            "state": state,
-                        }
+                        return self._view(events, state, warnings, write="ALREADY_RECORDED", event=existing)
                     raise ValidationError(
                         "EVENT_ID_REUSED",
                         f"Event ID '{normalized['id']}' already exists with different content.",
                     )
 
             before_state, acc = self._replay_with_snapshot(events, current_workspace_sha256=workspace_sha256)
-            before_head = events[-1]["sha256"] if events else None
-            before_cursor = self._compute_cursor(before_head, before_state)
-
+            before_cursor = self._compute_cursor(events[-1]["sha256"] if events else None, before_state)
             if cursor is not None and cursor != before_cursor:
                 raise RetryableError(
                     "CURSOR_MISMATCH",
@@ -587,12 +373,13 @@ class TaskJournal:
                 )
 
             now = now_utc_iso()
-            next_n = len(events) + 1
+            hlc = max(_timestamp_to_us(now) * 1000, (events[-1]["hlc"] + 1) if events else 0)
             envelope_to_write = {
                 "schema": JOURNAL_SCHEMA,
                 "task_id": self.task_id,
-                "n": next_n,
-                "previous": before_head,
+                "writer": self.writer,
+                "branch": self.store.current_branch,
+                "hlc": hlc,
                 "at": now,
                 "origin": origin,
                 "workspace_sha256": workspace_sha256,
@@ -600,36 +387,23 @@ class TaskJournal:
             }
 
             trial_acc = copy.deepcopy(acc) if acc is not None else _empty_accumulator()
-            temp_sha = digest(envelope_to_write)
-            trial_env = {**envelope_to_write, "sha256": temp_sha}
-            _apply_event_to_acc(trial_acc, trial_env, when_key=parse_timestamp(now), known_key=None)
+            raw = _event_bytes(envelope_to_write)
+            actual_sha = sha256_bytes(raw.rstrip(b"\n"))
+            committed_env = {**envelope_to_write, "n": len(events) + 1, "sha256": actual_sha}
+            _apply_event_to_acc(trial_acc, committed_env, when_key=parse_timestamp(now), known_key=None)
 
-            raw_line = append_jsonl_line(self.events_path, envelope_to_write, mode=0o600)
-            actual_sha = sha256_bytes(raw_line.rstrip(b"\n"))
-            committed_env = {**envelope_to_write, "sha256": actual_sha}
-            if normalized["id"] in trial_acc["rows"]:
-                trial_acc["rows"][normalized["id"]]["sha256"] = actual_sha
+            self._sync_own_copies(events)
+            self._write_event(envelope_to_write)
             events.append(committed_env)
+            scrubbed = normalized["kind"] == "REVOKE" and self._scrub_revoked(events, normalized["ref"])
 
-            atomic_write_json(
-                self.anchor_path,
-                {
-                    "task_id": self.task_id,
-                    "count": next_n,
-                    "head": actual_sha,
-                    "updated_at": now,
-                },
-                pretty=False,
-                mode=0o600,
-            )
-
-            if force_snapshot or (next_n % SNAPSHOT_INTERVAL == 0):
+            if force_snapshot or (len(events) % SNAPSHOT_INTERVAL == 0):
                 atomic_write_json(
                     self.snapshot_path,
                     {
                         "task_id": self.task_id,
-                        "count": next_n,
-                        "head": actual_sha,
+                        "count": len(events),
+                        "prefix_digest": self._prefix_digest(events, len(events)),
                         "has_scheduled": bool(trial_acc["scheduled"] or trial_acc.get("has_future")),
                         "accumulator": trial_acc,
                     },
@@ -643,18 +417,11 @@ class TaskJournal:
                 when_key=parse_timestamp(now),
                 current_workspace_sha256=workspace_sha256,
             )
-            after_cursor = self._compute_cursor(actual_sha, after_state)
 
         with StateCache(self.store.cache_db) as cache:
             cache.sync_journal_events(self.task_id, events)
 
-        return {
-            "schema": JOURNAL_SCHEMA,
-            "task_id": self.task_id,
-            "count": next_n,
-            "head": actual_sha,
-            "cursor": after_cursor,
-            "write": "APPENDED",
-            "event": committed_env,
-            "state": after_state,
-        }
+        extra: Dict[str, Any] = {"write": "APPENDED", "event": committed_env}
+        if scrubbed:
+            extra["scrubbed"] = normalized["ref"]
+        return self._view(events, after_state, warnings, **extra)

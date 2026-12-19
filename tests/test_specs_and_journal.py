@@ -74,19 +74,28 @@ class SpecsAndJournalTests(unittest.TestCase):
             cur = res["cursor"]
 
         self.assertTrue(journal.snapshot_path.is_file())
-        self.assertTrue(journal.anchor_path.is_file())
 
         reloaded = TaskJournal(self.store, "T-01").show()
         self.assertEqual(reloaded["count"], SNAPSHOT_INTERVAL + 6)
         self.assertEqual(reloaded["cursor"], cur)
 
-        # Deleting snapshot.json + truncating last line of events.jsonl MUST be caught by external anchor!
+        # Deleting or editing the committed copy of a local event cannot rewrite history:
+        # the machine-local mirror wins and the edit is reported.
         journal.snapshot_path.unlink()
-        lines = journal.events_path.read_bytes().splitlines()
-        journal.events_path.write_bytes(b"\n".join(lines[:-1]) + b"\n")
-        with self.assertRaises(IntegrityError) as err:
+        victim = sorted(journal.folder.glob("*.json"))[0]
+        victim.unlink()
+        self.assertEqual(TaskJournal(self.store, "T-01").show()["count"], SNAPSHOT_INTERVAL + 6)
+        edited = sorted(journal.folder.glob("*.json"))[0]
+        edited.write_text(edited.read_text().replace("Progress", "Rewritten"))
+        view = TaskJournal(self.store, "T-01").show()
+        self.assertEqual(view["state"]["integrity_warnings"], [{"id": edited.stem, "code": "EDITED_COPY_RESTORED"}])
+        self.assertFalse(any("Rewritten" in r["text"] for r in view["state"]["history"]))
+
+        # Corrupting the protected machine-local mirror is fatal (exit 5).
+        mirror_file = sorted(journal.mirror.glob("*.json"))[0]
+        mirror_file.write_text("{broken")
+        with self.assertRaises(IntegrityError):
             TaskJournal(self.store, "T-01").show()
-        self.assertEqual(err.exception.code, "JOURNAL_TRUNCATED")
 
     def test_bitemporal_replay_and_attempt_locking(self) -> None:
         journal = TaskJournal(self.store, "T-01")

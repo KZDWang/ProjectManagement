@@ -120,7 +120,10 @@ class CliEndToEndTests(unittest.TestCase):
         self.cli("guard", "--write", "src/auth/tokens.py", expected_code=EXIT_OK)
 
         # 11. Tampering with journal file triggers EXIT_CORRUPTED (5)
-        events_file = self.repo / ".git/devstatus/journals/AUTH-1/events.jsonl"
+        # Committed per-event files are restored from the local mirror; corrupting the mirror is fatal.
+        self.assertTrue(sorted((self.repo / ".devstatus/tasks/AUTH-1/journal").glob("*.json")))
+        mirror_files = sorted((self.repo / ".git/devstatus/journal-events/AUTH-1").glob("*.json"))
+        events_file = mirror_files[0]
         events_file.write_text("{corrupted-json\n")
         corrupt_out = json.loads(self.cli("history", "--json", expected_code=EXIT_CORRUPTED).stdout)
         self.assertEqual(corrupt_out["exit_code"], EXIT_CORRUPTED)

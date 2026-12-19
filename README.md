@@ -57,6 +57,13 @@ devstatus verify -- pytest tests/test_export.py
 
 # 6. Inspect the <=400-token handoff capsule
 devstatus brief
+
+# 7. See (or undo) what changed since the last passing verify
+devstatus diff
+devstatus rewind          # dry run; add --yes to restore (current state is backed up to a local ref)
+
+# 8. In CI: committed receipts must match the checkout and re-pass
+devstatus ci
 ```
 
 Output of `devstatus brief` after someone edits `src/export/csv.py` without re-running tests:
@@ -82,12 +89,14 @@ Next step: Keep csv.reader
 │       ├── task.json                  # Scope globs, dependencies, ACTIVE / PAUSED / CLOSED control state
 │       ├── specs/                     # Versioned adopted specs
 │       ├── decisions.jsonl            # Hash-chained spec adoption ledger + witness
-│       └── receipt.json               # Hash-pinned verification receipt (no giant raw logs)
+│       ├── journal/<event_id>.json    # Failed attempts, decisions, next steps: one immutable file per event
+│       └── receipt.json               # Hash-pinned verification receipt + last-green snapshot pointer
 │
 └── .git/devstatus/                    # Shared automatically by ALL `git worktree`s on this machine!
+    │                                  # (+ refs/devstatus/green/<task>: local tree of the last passing run)
     ├── claims.json                    # Atomic cross-worktree task & scope locks (auto-reaps deleted worktrees)
-    ├── journals/T-01/events.jsonl     # Append-only hash-chained trial log + 50-event snapshots
-    ├── anchors/T-01.anchor.json       # External head witness catching log truncation
+    ├── controls.json                  # Live PAUSED/CLOSED overlay visible to every local worktree
+    ├── journal-events/T-01/           # Mirror of every event written on this machine (wins over edited copies)
     ├── state.sqlite                   # Racy-git-safe stat SHA-256 cache + FTS5 sub-ms pitfall search
     └── logs/T-01/                     # Full captured test stdout/stderr
 ```
@@ -96,14 +105,22 @@ Next step: Keep csv.reader
 
 ## Host Integrations (`devstatus init --host all`)
 
-- **Claude Code (`--host cc`)**: Non-destructively configures `.claude/settings.json` with three lifecycle hooks:
-  - `SessionStart`: Injects `devstatus brief` on fresh start and `--resume`.
-  - `PreToolUse` (`Edit|Write|MultiEdit`): Blocks writes with exit code `2` when the task is `PAUSED`, claimed by another worktree, out of `scope`, or targeting protected evidence (`receipt.json`).
+- **Claude Code (`--host cc`)**: Non-destructively configures `.claude/settings.json`:
+  - `SessionStart`: Injects `devstatus brief` on start, `--resume`, `/clear`, and after compaction.
+  - `UserPromptSubmit`: Re-injects only the brief lines that changed since the session last saw them (silent otherwise).
+  - `PreToolUse` (`Edit|Write|MultiEdit|NotebookEdit|Bash`): Blocks writes with exit code `2` when the task is `PAUSED`, claimed by another worktree, out of `scope`, or targeting DevStatus evidence; shell commands that write `.devstatus/` are blocked on a best-effort basis.
   - `Stop`: Blocks premature turn completion with exit code `2` if code changed after the last passing `devstatus verify`.
+  - `permissions.deny` gets `Edit(/.devstatus/**)` and `Edit(/.git/devstatus/**)`, and `env.DEVSTATUS_AGENT=1` marks sessions as agent sessions so owner-only controls (resume, spec adopt, limits, forced close) are refused.
 - **OpenAI Codex (`--host codex`)**: Installs an invariant 12-line protocol block in `AGENTS.md` (preserving prefix prompt cache) while `.git/devstatus/claims.json` prevents parallel `--worktree` threads from colliding.
 - **Hermes Agent (`--host hermes`)**: Generates `.hermes/skills/devstatus/SKILL.md` so Hermes keeps `MEMORY.md` lean while delegating verified task state and FTS5 pitfall search (`devstatus search`) to DevStatus.
 
 ---
+
+## What Is and Is Not Proof
+
+Local receipts are claims. Hooks and deny rules stop casual forgery, but an agent with a shell can always
+work around local checks. The proof is `devstatus ci`: on a clean CI checkout it requires every committed
+receipt to match the checked-out files and re-runs the task's verification command.
 
 ## Deterministic Exit Codes
 

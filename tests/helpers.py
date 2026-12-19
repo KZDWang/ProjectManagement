@@ -1,6 +1,7 @@
 """Shared test fixtures and Git repository helpers."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -14,6 +15,11 @@ if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
 from devstatus.git_ops import GIT_BIN  # noqa: E402
+
+# Tests act as the human owner by default, even when the suite itself runs inside an agent session.
+AGENT_ENV_MARKERS = ("DEVSTATUS_AGENT", "CLAUDECODE")
+for _marker in AGENT_ENV_MARKERS:
+    os.environ.pop(_marker, None)
 
 
 def git_init_sample(path: Path, files: Dict[str, str], *, with_remote: bool = True) -> None:

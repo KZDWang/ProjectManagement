@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+import re
+import shlex
+from typing import Any, Dict, List, Optional, Tuple
 
 from .errors import BlockedError
 from .journal import TaskJournal
+from .models import TaskRecord
 from .specs import inspect_specs
 from .store import ProjectStore
 from .tasks import get_claims, load_task, unmet_dependencies
@@ -19,6 +22,48 @@ def _locate_repo_for_path(store: ProjectStore, resolved: Path) -> Optional[Tuple
         if resolved == r_root or r_root in resolved.parents:
             return rid, resolved.relative_to(r_root).as_posix()
     return None
+
+
+def check_task_writable(store: ProjectStore, task_id: str, *, action: str = "write") -> TaskRecord:
+    """Raise BlockedError unless the task may change files now (not paused/closed, claimed here, deps met, no limit)."""
+    task = load_task(store, task_id)
+    if task.control.state == "PAUSED":
+        raise BlockedError(
+            "TASK_PAUSED",
+            f"Blocked {action}: task '{task_id}' is PAUSED by {task.control.by} ({task.control.reason}).",
+        )
+    if task.control.state == "CLOSED":
+        raise BlockedError(
+            "TASK_CLOSED",
+            f"Blocked {action}: task '{task_id}' is CLOSED. Reopen or switch tasks first.",
+        )
+
+    own_claim = get_claims(store).get(task_id)
+    if own_claim is not None and own_claim.worktree != store.worktree_id:
+        raise BlockedError(
+            "CLAIMED_BY_OTHER_WORKTREE",
+            f"Blocked {action}: task '{task_id}' is currently claimed by another worktree ({own_claim.worktree}).",
+        )
+
+    unmet = unmet_dependencies(store, task)
+    if unmet:
+        names = ", ".join(f"{u['task_id']} ({u['state']})" for u in unmet)
+        raise BlockedError(
+            "UNMET_DEPENDENCIES",
+            f"Blocked {action}: task '{task_id}' waits on unfinished dependencies: {names}.",
+        )
+
+    j_view = TaskJournal(store, task_id).show()
+    by_id = {r["id"]: r for r in j_view["state"]["history"]}
+    for eid in j_view["state"]["limits"].values():
+        lim = by_id.get(eid, {})
+        if lim.get("action", "all") in ("all", "write", "edit"):
+            raise BlockedError(
+                "ACTIVE_LIMIT",
+                f"Blocked {action}: active limit '{eid}' on task '{task_id}' ({lim.get('text')}).",
+            )
+
+    return task
 
 
 def check_write_guard(
@@ -44,11 +89,13 @@ def check_write_guard(
             f"Direct edits to DevStatus state file '{resolved.name}' are forbidden. Use `devstatus` CLI subcommands.",
         )
 
-    claude_settings = (store.workspace_root / ".claude" / "settings.json").resolve()
-    if resolved == claude_settings:
+    claude_settings = {
+        (store.workspace_root / ".claude" / name).resolve() for name in ("settings.json", "settings.local.json")
+    }
+    if resolved in claude_settings:
         raise BlockedError(
             "HOOK_TAMPER_BLOCKED",
-            "Direct edits to `.claude/settings.json` hook guardrails are blocked during active tasks.",
+            "Direct edits to `.claude/settings.json` / `settings.local.json` hook guardrails are blocked.",
         )
 
     # 2. Enforce workspace containment
@@ -87,43 +134,8 @@ def check_write_guard(
     if task_id is None:
         return {"allowed": True, "reason": "No active task bound; no foreign worktree claim matched."}
 
-    # 4. Task-specific control, dependency, limit, and scope checks
-    task = load_task(store, task_id)
-    if task.control.state == "PAUSED":
-        raise BlockedError(
-            "TASK_PAUSED",
-            f"Blocked write to '{target_path}': task '{task_id}' is PAUSED by {task.control.by} ({task.control.reason}).",
-        )
-    if task.control.state == "CLOSED":
-        raise BlockedError(
-            "TASK_CLOSED",
-            f"Blocked write to '{target_path}': task '{task_id}' is CLOSED. Reopen or switch tasks first.",
-        )
-
-    own_claim = claims.get(task_id)
-    if own_claim is not None and own_claim.worktree != store.worktree_id:
-        raise BlockedError(
-            "CLAIMED_BY_OTHER_WORKTREE",
-            f"Blocked write: task '{task_id}' is currently claimed by another worktree ({own_claim.worktree}).",
-        )
-
-    unmet = unmet_dependencies(store, task)
-    if unmet:
-        names = ", ".join(f"{u['task_id']} ({u['state']})" for u in unmet)
-        raise BlockedError(
-            "UNMET_DEPENDENCIES",
-            f"Blocked write: task '{task_id}' waits on unfinished dependencies: {names}.",
-        )
-
-    j_view = TaskJournal(store, task_id).show()
-    by_id = {r["id"]: r for r in j_view["state"]["history"]}
-    for eid in j_view["state"]["limits"].values():
-        lim = by_id.get(eid, {})
-        if lim.get("action", "all") in ("all", "write", "edit"):
-            raise BlockedError(
-                "ACTIVE_LIMIT",
-                f"Blocked write: active limit '{eid}' on task '{task_id}' ({lim.get('text')}).",
-            )
+    # 4. Task-specific control, claim, dependency, and limit checks
+    task = check_task_writable(store, task_id, action=f"write to '{target_path}'")
 
     if task.scope:
         allowed_in_scope = False
@@ -148,6 +160,130 @@ def check_write_guard(
             )
 
     return {"allowed": True, "task_id": task_id, "path": target_path}
+
+
+_FD_REDIRECT = re.compile(r"\d*>&\d+|\d*>\s*/dev/null")
+_PROTECTED = re.compile(r"\.devstatus(?![\w-])|\.git/devstatus|\.claude/settings(?:\.local)?\.json")
+_POLICY_NAMES = ("CLAUDECODE", "DEVSTATUS_AGENT")
+_ANY_ARG_WRITERS = frozenset({"rm", "rmdir", "touch", "truncate", "chmod", "chown", "tee", "shred", "unlink"})
+_TARGET_WRITERS = frozenset({"cp", "install", "rsync", "ln", "scp"})  # only the last argument is written
+_READERS = frozenset({"git", "devstatus", "cat", "ls", "head", "tail", "less", "grep", "rg", "wc", "jq", "diff", "stat", "file"})
+_INTERPRETERS = frozenset({"python", "python3", "node", "ruby", "perl", "php", "bash", "sh", "zsh"})
+_CODE_WRITES = re.compile(
+    r"open\([^)]*['\"][wax+]|write_text|write_bytes|\.write\(|shutil\.|os\.(?:remove|unlink|rename|replace|truncate)"
+    r"|rmtree|unlink\(|fs\.(?:write|rm|unlink|rename)|File\.write|>"
+)
+_GIT_PATH_WRITERS = frozenset({"checkout", "restore", "rm", "mv", "clean", "reset"})
+_SEGMENT_OPS = frozenset({"&&", "||", ";", "|", "&", "|&", ";;", "(", ")"})
+_REDIRECT_OPS = frozenset({">", ">>", ">|", "&>", "&>>", "<>"})
+_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _tokenize(command: str) -> Optional[List[str]]:
+    lexer = shlex.shlex(_FD_REDIRECT.sub(" ", command), posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        return list(lexer)
+    except ValueError:
+        return None
+
+
+def _spoofs_session_role(words: List[str]) -> bool:
+    """True for VAR=… prefixes, `env -u/-i`, `unset`, or `export` that change the agent-session markers."""
+    i = 0
+    while i < len(words) and _ASSIGNMENT.match(words[i]):
+        if words[i].split("=", 1)[0] in _POLICY_NAMES:
+            return True
+        i += 1
+    if i >= len(words):
+        return False
+    cmd, args = Path(words[i]).name, words[i + 1 :]
+    if cmd == "env":
+        return any(a in ("-i", "--ignore-environment") or a in _POLICY_NAMES or a.split("=", 1)[0] in _POLICY_NAMES for a in args)
+    if cmd in ("unset", "export", "declare", "typeset"):
+        return any(a.split("=", 1)[0] in _POLICY_NAMES for a in args)
+    return False
+
+
+def _segment_writes_protected(tokens: List[str], inside_protected: bool) -> bool:
+    def protected(tok: str) -> bool:
+        return bool(_PROTECTED.search(tok)) or (inside_protected and not tok.startswith(("/", "~", "-")))
+
+    for i, tok in enumerate(tokens):
+        if tok in _REDIRECT_OPS and i + 1 < len(tokens) and protected(tokens[i + 1]):
+            return True
+    words = [t for t in tokens if t not in _REDIRECT_OPS]
+    while words and _ASSIGNMENT.match(words[0]):
+        words = words[1:]
+    if not words:
+        return False
+    cmd, args = Path(words[0]).name, words[1:]
+    targets = [a for a in args if not a.startswith("-")]
+    if cmd == "git":
+        sub = next((a for a in args if not a.startswith("-")), "")
+        return sub in _GIT_PATH_WRITERS and any(protected(a) for a in args[args.index(sub) + 1 :]) if sub else False
+    if cmd in _READERS:
+        return False
+    if cmd in _ANY_ARG_WRITERS or cmd == "mv":
+        return any(protected(a) for a in targets)
+    if cmd in _TARGET_WRITERS:
+        return bool(targets) and protected(targets[-1])
+    if cmd == "dd":
+        return any(a.startswith("of=") and protected(a[3:]) for a in args)
+    if cmd == "tar":
+        return any(protected(a) for a in args) and any(a.startswith(("-x", "x", "--extract")) or a == "-C" for a in args)
+    if cmd in _INTERPRETERS or cmd.startswith("python"):
+        return any(protected(a) for a in args) and any(_CODE_WRITES.search(a) for a in args)
+    if cmd == "sed":
+        return any(a == "-i" or a.startswith("-i") or a == "--in-place" for a in args) and any(protected(a) for a in targets)
+    if cmd == "find":
+        return any(protected(a) for a in args) and any(a in ("-delete", "-exec", "-execdir") for a in args)
+    return False
+
+
+def check_bash_guard(store: ProjectStore, command: str) -> Dict[str, Any]:
+    """Best-effort block of shell commands that write DevStatus evidence/hook config or spoof the session role.
+
+    Reads stay allowed, and so do `git`/`devstatus` invocations except git subcommands that overwrite paths under
+    `.devstatus/`. Owner events dropped into the checkout without being committed are ignored by journal replay,
+    and `devstatus ci` re-running receipts on a clean checkout is the authoritative check.
+    """
+    runtime = str(store.runtime_dir)
+    tokens = _tokenize(command.replace(runtime, ".git/devstatus"))
+    if tokens is None:
+        if _PROTECTED.search(command) or runtime in command or any(n in command for n in _POLICY_NAMES):
+            raise BlockedError(
+                "FORGED_EVIDENCE_BLOCKED",
+                "Could not parse a shell command that references DevStatus state; use `devstatus` subcommands instead.",
+            )
+        return {"allowed": True, "reason": "Command does not reference DevStatus state."}
+
+    inside_protected = False
+    segment: List[str] = []
+    for tok in tokens + [";"]:
+        if tok not in _SEGMENT_OPS:
+            segment.append(tok)
+            continue
+        if segment:
+            words = [t for t in segment if t not in _REDIRECT_OPS]
+            if _spoofs_session_role(words):
+                raise BlockedError(
+                    "POLICY_BYPASS_BLOCKED",
+                    "Changing CLAUDECODE or DEVSTATUS_AGENT is blocked: owner-only DevStatus controls must be run "
+                    "by the owner in their own terminal.",
+                )
+            if _segment_writes_protected(segment, inside_protected):
+                raise BlockedError(
+                    "FORGED_EVIDENCE_BLOCKED",
+                    "Shell writes to DevStatus state (.devstatus/, <git-common-dir>/devstatus/) or Claude Code "
+                    "settings are blocked. Use `devstatus` subcommands instead.",
+                    details={"segment": " ".join(segment)[:200]},
+                )
+            if words and Path(words[0]).name in ("cd", "pushd"):
+                dest = words[1] if len(words) > 1 else ""
+                inside_protected = bool(_PROTECTED.search(dest)) or (inside_protected and not dest.startswith(("/", "~")) and dest not in ("", ".."))
+        segment = []
+    return {"allowed": True, "reason": "No write to DevStatus state detected."}
 
 
 def check_stop_guard(store: ProjectStore, task_id: Optional[str]) -> Dict[str, Any]:

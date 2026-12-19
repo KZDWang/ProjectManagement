@@ -225,19 +225,16 @@ class StateCache:
         if not events:
             return
         try:
-            row = self._conn.execute(
-                "SELECT COUNT(*), COALESCE(MAX(event_n), 0) FROM fts_indexed_events WHERE task_id = ?",
-                (task_id,),
-            ).fetchone()
-            count, max_n = (row[0], row[1]) if row else (0, 0)
-            rebuild = count != max_n or count > len(events)
-            if not rebuild and count > 0:
-                tip = self._conn.execute(
-                    "SELECT event_sha256 FROM fts_indexed_events WHERE task_id = ? AND event_n = ?",
-                    (task_id, count),
-                ).fetchone()
-                if not tip or tip[0] != events[count - 1].get("sha256"):
-                    rebuild = True
+            indexed = [
+                r[0]
+                for r in self._conn.execute(
+                    "SELECT event_sha256 FROM fts_indexed_events WHERE task_id = ? ORDER BY event_n",
+                    (task_id,),
+                ).fetchall()
+            ]
+            count = len(indexed)
+            # Merged journals can insert events anywhere in the order, so compare the whole indexed prefix.
+            rebuild = count > len(events) or indexed != [str(e.get("sha256", "")) for e in events[:count]]
 
             with self._conn:
                 start_idx = count

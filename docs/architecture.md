@@ -6,8 +6,9 @@ DevStatus separates **Git-committed team contracts** from **worktree-shared loca
 .devstatus/ (Git-tracked)                  <git-common-dir>/devstatus/ (Worktree-shared local)
   ├── config.json                            ├── claims.json (atomic cross-worktree locks)
   └── tasks/<ID>/                            ├── controls.json (0ms cross-worktree PAUSED overlay)
-      ├── task.json (scope, control)         ├── journals/<ID>/events.jsonl + snapshot.json
-      ├── specs/ + decisions.jsonl           ├── anchors/<ID>.anchor.json (truncation witness)
+      ├── task.json (scope, control)         ├── writers.json (worktree -> writer ID, provenance only)
+      ├── journal/<event_id>.json            ├── journal-events/<ID>/ (mirror of locally written events)
+      ├── specs/ + decisions.jsonl           ├── journal-cache/<ID>/snapshot.json (replay cache)
       └── receipt.json (input pins)          ├── state.sqlite (stat SHA-256 cache + FTS5)
                                              └── logs/<ID>/*.log (raw test output)
 ```
@@ -24,16 +25,26 @@ DevStatus separates **Git-committed team contracts** from **worktree-shared loca
 | `store.py` | Dual-layer path resolution, 0ms cross-worktree control overlay, and branch/claim task ID inference. |
 | `workspace.py` | Incremental workspace & task-scope fingerprinting plus exact file-level diffing against receipts. |
 | `specs.py` | Hash-chained `ADOPT` vs `DRAFT` spec ledger, bi-temporal queries, and Markdown link/anchor checks. |
-| `journal.py` | Decoupled `events.jsonl` log with periodic 50-event projection snapshots and external head anchors. |
-| `verify.py` | Before/after input hashing around test execution, mid-run instability detection, and receipt evaluation. |
+| `policy.py` | Detects agent sessions (`DEVSTATUS_AGENT`, `CLAUDECODE`) and refuses owner-only controls there. |
+| `journal_replay.py` | Pure event validation and replay reducer; merged events that clash are reported as `conflicts`, not fatal. |
+| `journal.py` | Git-tracked per-event files unioned with a machine-local mirror, ordered by a hybrid logical clock; local replay snapshots. |
+| `snapshots.py` | Last-green working-tree snapshots (temporary index + `write-tree`, pinned by `refs/devstatus/green/<task>`), `diff`, `rewind`. |
+| `verify.py` | Before/after input hashing around test execution, last-green pinning, receipt evaluation, and CI replay (`ci`). |
 | `tasks.py` | Task lifecycle transitions (`ACTIVE`/`PAUSED`/`CLOSED`) and cross-worktree scope-collision claims. |
-| `handoff.py` | Proof-carrying handoff assembly, ≤32 KiB priority-aware bounding, ≤1,500-char `brief`, and `AgentSlot`. |
-| `guard.py` | Deterministic pre-tool write guard (`--write`) and unverified-turn completion gate (`--stop`). |
-| `hosts.py` | Idempotent setup and stdin lifecycle hook handler for Claude Code, Codex `AGENTS.md`, and Hermes `SKILL.md`. |
-| `cli.py` | Declarative `argparse` parser with per-subcommand handlers (`_cmd_*`) and JSON/human output formatting. |
+| `handoff.py` | Proof-carrying handoff assembly, related-failure recall by scope paths, ≤32 KiB bounding, ≤1,500-char `brief`. |
+| `guard.py` | Pre-tool write guard, best-effort Bash evidence guard, and unverified-turn completion gate (`--stop`). |
+| `hosts.py` | Idempotent host setup (hooks, deny rules, env) and the Claude Code hook handler, incl. per-session brief deltas. |
+| `commands.py` | One `cmd_*` handler per subcommand with JSON/human output formatting. |
+| `cli.py` | Declarative `argparse` tree, dispatch, and exit-code mapping. |
 
 ## Key Invariants
 
 1. **Journal cursor independence**: Editing source files never invalidates the task journal's optimistic concurrency `cursor`; workspace SHA-256 is attached to events as provenance metadata.
 2. **Racy-git safety**: `StateCache` re-reads file bytes whenever `mtime` or `ctime` is within 1 second of the scan wall clock.
-3. **Retroactive revocation**: A `REVOKE` event scrubs target event payloads across current views, historical `as_of` views, and the SQLite FTS5 index.
+3. **Retroactive revocation**: A `REVOKE` event scrubs target event payloads across current views, historical `as_of` views, and the SQLite FTS5 index. Because journals are committed, the original text stays in Git history; rewrite history if a secret was logged.
+4. **One immutable file per event**: `journal/<event_id>.json` is never rewritten, so merges (including squash merges) never conflict. Reads take the union of the checkout and the machine-local mirror: sibling worktrees see each other's events before commit, a checkout of an older branch cannot hide a LIMIT, and an edited copy of a local event is replaced by the mirror copy and reported (`integrity_warnings`). Deleted or edited local event files are rewritten from the mirror on the next append (events from the current branch only). Unreadable or clashing foreign events are reported, never fatal; only a corrupted mirror exits `5`, and in Claude Code hooks that becomes a block (exit `2`) so guards never fail open.
+   - Owner controls (`LIMIT`, `WITHDRAW`, `REVOKE`) that were not written on this machine count only when the file is committed at `HEAD` unchanged, so a file dropped into the checkout cannot lift a limit.
+   - `CHOOSE`/`DECIDE` recorded on another branch (for example a deleted spike) stay local and are not applied; failed attempts, notes, checks, and limits apply everywhere.
+   - `REVOKE` replaces the target's stored copies with a redacted stub. Text that was already pushed stays in Git history.
+5. **Clock skew cannot future-date local events**: ordering uses a hybrid logical clock (`hlc`), while `at` and default effective times stay on the writer's own wall clock.
+6. **Snapshots never touch user state**: last-green trees are built from a copy of the index; `rewind` changes only in-scope working-tree files and pins the pre-rewind state to `refs/devstatus/backup/<task>` first.

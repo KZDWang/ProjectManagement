@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import re
+import secrets
 from typing import Any, Dict, List, Optional, Tuple
 
 from .atomic import atomic_write_bytes, atomic_write_json, file_lock, load_json_file, parse_timestamp, validate_id
@@ -64,13 +65,28 @@ class ProjectStore:
         return self.task_dir(task_id) / "specs"
 
     def journal_dir(self, task_id: str) -> Path:
+        """Git-tracked journal: one immutable file per event, .devstatus/tasks/<ID>/journal/<event_id>.json."""
+        return self.task_dir(task_id) / "journal"
+
+    def legacy_journal_dir(self, task_id: str) -> Path:
+        """Pre-0.3 machine-local journal location, migrated on first access."""
         validate_id(task_id, "task_id")
         return self.runtime_dir / "journals" / task_id
 
-    def anchor_file(self, task_id: str) -> Path:
-        """External log-head witness stored outside journals/<task_id>/ to catch tail+snapshot deletion."""
+    def journal_cache_dir(self, task_id: str) -> Path:
+        """Machine-local replay snapshot cache (never committed)."""
         validate_id(task_id, "task_id")
-        return self.runtime_dir / "anchors" / f"{task_id}.anchor.json"
+        return self.runtime_dir / "journal-cache" / task_id
+
+    def journal_mirror_dir(self, task_id: str) -> Path:
+        """Machine-local copy of every event written on this machine (shared by all local worktrees)."""
+        validate_id(task_id, "task_id")
+        return self.runtime_dir / "journal-events" / task_id
+
+    @property
+    def journal_writer_id(self) -> str:
+        """Stable random writer ID for this worktree, persisted in the worktree-shared runtime registry."""
+        return resolve_writer_id(self)
 
     def logs_dir(self, task_id: str) -> Path:
         validate_id(task_id, "task_id")
@@ -106,6 +122,34 @@ class ProjectStore:
             for child in tasks_root.iterdir()
             if child.is_dir() and (child / "task.json").is_file()
         )
+
+
+def resolve_writer_id(store: ProjectStore) -> str:
+    """Return (creating on first use) the journal writer ID bound to this worktree path."""
+    registry = store.runtime_dir / "writers.json"
+    key = store.worktree_id
+    if registry.is_file():
+        try:
+            doc, _ = load_json_file(registry)
+            known = doc.get("writers", {})
+            if isinstance(known, dict) and isinstance(known.get(key), str):
+                return validate_id(known[key], "writer")
+        except Exception:
+            pass
+    with file_lock(store.runtime_dir / "writers.lock", exclusive=True):
+        writers: Dict[str, str] = {}
+        if registry.is_file():
+            try:
+                doc, _ = load_json_file(registry)
+                raw = doc.get("writers", {})
+                if isinstance(raw, dict):
+                    writers = {str(k): str(v) for k, v in raw.items()}
+            except Exception:
+                writers = {}
+        if key not in writers:
+            writers[key] = f"w-{secrets.token_hex(5)}"
+            atomic_write_json(registry, {"schema": "devstatus-writers/1", "writers": writers}, pretty=True, mode=0o600)
+        return validate_id(writers[key], "writer")
 
 
 def read_shared_controls(store: ProjectStore) -> Dict[str, Dict[str, Any]]:

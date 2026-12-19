@@ -10,7 +10,8 @@ from typing import Any, Dict, Iterable, List, Optional, Pattern, Sequence, Tuple
 from .atomic import digest
 from .cache import StateCache
 from .errors import RetryableError, ValidationError
-from .git_ops import list_repo_files, run_git
+from .git_ops import last_commit_paths, list_changed_paths, list_repo_files, run_git
+from .models import TaskRecord
 from .store import ProjectStore
 
 
@@ -268,3 +269,28 @@ def diff_against_manifest(current_files: Dict[str, str], recorded_files: Dict[st
         if k in recorded_files and current_files[k] != recorded_files[k]
     )
     return {"added": added, "modified": modified, "deleted": deleted}
+
+
+def changed_paths_in_scope(store: ProjectStore, task: TaskRecord, *, limit: int = 40) -> List[str]:
+    """In-scope paths the agent is working on, qualified like snapshot keys (used to recall failures elsewhere).
+
+    Uses uncommitted changes first; if everything was already committed, falls back to the HEAD commit's files.
+    """
+    repos = store.repositories
+    known = set(repos)
+    default_repo = "default" if "default" in repos else sorted(repos)[0]
+    single = list(repos) == ["default"]
+    target = sorted(task.repositories) if task.repositories else sorted(repos)
+
+    def _collect(lister: Any) -> List[str]:
+        found: List[str] = []
+        for rid in target:
+            for rel in lister(repos[rid]):
+                if task.scope and not matches_task_scope(rid, rel, task.scope, default_repo=default_repo, known_repos=known):
+                    continue
+                found.append(rel if single else f"{rid}:{rel}")
+                if len(found) >= limit:
+                    return found
+        return found
+
+    return _collect(list_changed_paths) or _collect(last_commit_paths)
