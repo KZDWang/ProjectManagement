@@ -1,0 +1,12 @@
+#!/usr/bin/env python3
+"""Local executable launcher for DevStatus without requiring pip install."""
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / "src"))
+
+from devstatus.cli import entrypoint
+
+if __name__ == "__main__":
+    entrypoint()

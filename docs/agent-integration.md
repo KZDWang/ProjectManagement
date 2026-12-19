@@ -1,67 +1,34 @@
-# Agent integration
+# Agent Integration
 
-DevStatus answers a host's request on demand. The host chooses when to refresh, what to show the model and when to ask the user for a decision. No background process observes chat sessions.
+DevStatus uses an **Inversion-of-Control (IoC)** design tailored for prompt-cache stability and deterministic enforcement across Claude Code, OpenAI Codex, and Hermes Agent.
 
-## One request
+## Three-Tier Context Budget
 
-After [setting up the examples](getting-started.md), send one JSON object on standard input.
+1. **Tier 0 — Invariant Protocol (`AGENTS.md`)**: 12 static lines with zero timestamps so prefix KV prompt caches remain 100% intact across turns.
+2. **Tier 1 — 400-Token Capsule (`devstatus brief`)**: Hard-capped at 1,500 characters. Injected on `SessionStart` (including `--resume` and post-`/clear`) or polled with `--if-changed <state_sha256>`.
+3. **Tier 2 — On-Demand Detail (`devstatus handoff` / `devstatus search`)**: Bounded to 32 KiB (preserving failed attempts, pending runs, and limits while truncating old notes), backed by local SQLite FTS5 keyword search.
 
-```sh
-printf '%s\n' '{"request":"resume reports T-01 [spec]"}' | ./project-work ask
-```
+## Claude Code Lifecycle Hooks
 
-Use an explicit project, change ID and, when necessary, an object in square brackets. Supported English read intents include `resume`, `status`, `next step`, `inspect`, `check` and `review`. Mentioning adoption or deployment cannot grant permission.
+`devstatus init --host cc` writes four handlers into `.claude/settings.json`:
 
-Check the returned project, change, object and status. Stop on a mismatch, error, `NEEDS_CLARIFICATION` or `REVIEW_REQUIRED`. Respect the owner's decision, limits, pending attempts and strict result even if the request was answered successfully.
+- **`SessionStart`**: Runs `devstatus guard --cc-hook` -> prints `devstatus brief` to `stdout` so Claude receives verified task facts immediately. This also fires after compaction (`source: "compact"`), so the facts survive a lossy summary.
+- **`UserPromptSubmit`**: Prints nothing unless the brief changed since this session last saw it; then prints only the changed lines (for example `Verification: PASS / STALE`). State per session lives in `<git-common-dir>/devstatus/hook-sessions/`.
+- **`PreToolUse` (`Edit|Write|MultiEdit|NotebookEdit|Bash`)**: Runs `devstatus guard --cc-hook`. For `Bash`, it blocks commands that write `.devstatus/`, `<git-common-dir>/devstatus/`, or `.claude/settings*.json` (including after `cd` into them, and git subcommands such as `checkout`/`restore`/`rm` on those paths), and commands that change `CLAUDECODE`/`DEVSTATUS_AGENT`. Reads and other `git`/`devstatus` invocations are allowed. This is best effort; `devstatus ci` is the real check. For file tools it reads `tool_input.file_path` and exits with code **`2`** (`EXIT_BLOCKED`) if:
+  - The task is `PAUSED` or `CLOSED`
+  - Another live `git worktree` holds the claim on the task
+  - The target file falls outside the task's `scope`
+  - The agent attempts to directly edit `receipt.json` or `decisions.jsonl`
+- **`Stop`**: Runs `devstatus guard --cc-hook` -> blocks premature turn completion with exit code **`2`** if verification is `STALE` or `FAILED`, instructing Claude to run `devstatus verify` first.
 
-## Poll without appending a growing transcript
+`init` runs the hook command once and refuses to install one that cannot start. The `PreToolUse` and `Stop` hooks fail closed: if DevStatus cannot run (not installed after a fresh clone, broken config), the hook exits `2` with a message instead of silently allowing the action. `SessionStart` and `UserPromptSubmit` stay non-blocking.
 
-Run this Python example from the checkout root after setup. The child accepts one JSON line per request. Keep one slot per serial consumer.
+It also adds `Edit(/.devstatus/**)` and `Edit(/.git/devstatus/**)` to `permissions.deny` (a leading `/` is relative to the session's root directory, so start Claude Code at the repository root) and sets `env.DEVSTATUS_AGENT=1` so owner-only controls are refused. If you enable Claude Code's Bash sandbox, Edit deny rules also restrict sandboxed writes, which blocks `devstatus` itself from writing receipts; let `devstatus` run outside the sandbox.
 
-```python
-import json
-import subprocess
-from task_context import AgentSlot
+## OpenAI Codex & Multi-Worktree Orchestration
 
-slot = AgentSlot(current=True)
-with subprocess.Popen(
-    ["./project-work", "ask-loop"],
-    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-    text=True, encoding="utf-8",
-) as child:
-    def exchange(line):
-        child.stdin.write(line)
-        child.stdin.flush()
-        reply = child.stdout.readline()
-        if not reply:
-            raise RuntimeError("DevStatus closed the stream")
-        return reply
+When running parallel Codex threads (`codex --worktree`), all worktrees share `<git-common-dir>/devstatus/`, and each worktree reads its siblings' journal files live. Codex has no session `env` hook here, so set `DEVSTATUS_AGENT=1` in its shell environment policy if you want owner-only controls refused. Running `devstatus task claim <TASK_ID> --owner codex` prevents two worktree agents from claiming the same task or editing overlapping `scope` paths.
 
-    for _ in range(2):
-        changed = slot.refresh("resume reports T-01 [spec]", exchange)
-        answer = json.loads(slot.context)
-        scope = answer.get("scope", {})
-        if (answer.get("status") != "ANSWERED"
-                or (scope.get("project"), scope.get("change")) != ("reports", "T-01")
-                or answer.get("object") != "spec"):
-            raise RuntimeError("Review the requested scope")
-        print(changed, answer["strict"], answer["next_step"])
-```
+## Hermes Agent Procedural Skill
 
-On unchanged input, the second refresh can return `False`. The slot holds the previous verified JSON string. Put its current value in one place in each new model request. Discard the selection on an exchange error. A new process starts cold.
-
-The client sends a request digest and a fresh poll ID. The server acknowledges an unchanged answer only when the prior digest, current digest and consumer's digest agree. A different request or lost state requires a replacement. The server recomputes the answer before acknowledging it.
-
-## Evidence that exceeds a reply
-
-Normal task replies have a 32 KiB budget. The reader prioritizes controls and current evidence. `omitted` includes filtered history, while `context.dropped` refers to rows omitted for space. `FETCH_EVENT` marks a pointer. Use the full view when necessary.
-
-- **Single event** — send `{"id":"s1","head":"<source.head>"}` to `./project-work PROJECT CHANGE event`. Substitute a visible ID and the current journal head. Reopen the task if the head changed.
-- **Segmented read** — start a separate read-only `ask-loop` stream with `{"request":"resume reports T-01 [spec]","segments":true}`. For a current eligible pointer, send `{"fetch":"s1","cursor":"<segments.cursor>"}` on the same stream. Use the latest cursor each time.
-- **Validation** — check the scope, opening, source, head, byte ranges, total length and digest. Concatenate UTF-8 chunks only for the same event. A partial event, expired cursor, revoked permission or changed version requires another review. Never present an incomplete event as complete.
-
-A segment sequence includes the first reply and allows at most eight calls, 32 KiB input, 128 KiB output and 120 seconds. Full journal views use a separate interface and can be much larger.
-
-## Retention
-
-Default requests forbid capture. The loop accepts only read-only requests. A single `ask` call can include `"retention":"ALLOW_CHECKS"` when the owner has allowed recording a recognized check. It records computed observations, with no authority to adopt a document or execute an action. A free-form prompt is never sufficient authority for a write. Use the [explicit journal commands](cli.md) for deliberate changes.
+`devstatus init --host hermes` writes `.hermes/skills/devstatus/SKILL.md` (or use `--hermes-home ~/.hermes` for user-global installation), pairing Hermes's curated `MEMORY.md` with DevStatus's hash-verified task receipts and FTS5 pitfall index.

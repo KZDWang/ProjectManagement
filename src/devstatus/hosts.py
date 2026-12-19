@@ -1,0 +1,412 @@
+"""Inversion-of-Control (IoC) host integrations and runtime hook handlers for Claude Code, Codex, and Hermes."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any, Dict, Iterable, List, Optional
+
+from . import EXIT_OK
+from .atomic import atomic_write_bytes, atomic_write_json, load_json_file, loads_strict, sha256_bytes
+from .errors import BlockedError, DevStatusError, IntegrityError, ValidationError
+from .guard import check_bash_guard, check_stop_guard, check_write_guard
+from .handoff import assemble_handoff, render_brief
+from .store import ProjectStore, infer_task_id, open_store
+
+SUPPORTED_HOSTS = frozenset({"cc", "codex", "hermes"})
+CLAUDE_DENY_RULES = ("Edit(/.devstatus/**)", "Edit(/.git/devstatus/**)")
+_SESSION_STATE_TTL_SECONDS = 7 * 24 * 3600
+
+_AGENTS_BEGIN = "<!-- devstatus:begin -->"
+_AGENTS_END = "<!-- devstatus:end -->"
+
+_AGENTS_BLOCK = f"""{_AGENTS_BEGIN}
+## DevStatus Task & Evidence Protocol
+
+This repository tracks task state, failed attempts, and verification receipts in `.devstatus/`.
+Agents use exactly three commands:
+
+1. `devstatus brief` — read task state, scope, stale checks, and failures to avoid before you start.
+2. `devstatus log --failed "<what broke>" --next "<next plan>"` — record an approach that did not work.
+3. `devstatus verify -- <test-command>` — run tests; only a fresh receipt counts as done.
+
+Never edit `.devstatus/` by hand, never write outside the task scope, and stop if the task is `PAUSED`.
+Owner controls (resume, spec adopt, limits, forced close) are refused inside agent sessions.
+{_AGENTS_END}
+"""
+
+_HERMES_SKILL_MD = """---
+name: devstatus
+description: Read task state, record failed attempts, and prove completion with hash-pinned test receipts via the devstatus CLI.
+---
+
+# DevStatus Procedural Skill
+
+Use `devstatus` in any repository containing `.devstatus/`. Keep `MEMORY.md` for durable preferences;
+task-level trial outcomes belong in DevStatus, where they are committed with the code and shared with
+every later session, teammate, and `delegate_task` subagent.
+
+## The three commands
+
+1. **Orient** before working:
+   ```bash
+   devstatus brief
+   ```
+   Check `State` (`ACTIVE` vs `PAUSED`), `Verification` (`MATCH` vs `STALE`), the allowed scope,
+   and both `Prior failed attempts` and `Related failures in other tasks`.
+
+2. **Record what did not work**, so nobody repeats it:
+   ```bash
+   devstatus log --failed "Approach X failed on edge case Y" --next "Switch to Z"
+   ```
+
+3. **Prove before reporting done**:
+   ```bash
+   devstatus verify -- <pytest / npm test / cargo test>
+   ```
+   Editing any in-scope file afterwards makes the receipt `STALE`; `devstatus diff` shows what changed
+   since the last passing run and `devstatus rewind` restores it.
+
+Owner controls (resume, spec adopt, limits, forced close) are refused inside agent sessions.
+"""
+
+
+def _claude_hook_command(store: ProjectStore) -> str:
+    """Resolve a hook command that actually runs on this machine, portable where possible."""
+    if (store.workspace_root / "devstatus").is_file():
+        return '"$CLAUDE_PROJECT_DIR"/devstatus guard --cc-hook'
+    if shutil.which("devstatus"):
+        return "devstatus guard --cc-hook"
+    # Not installed: run this very checkout's sources. Machine-specific, so `init` warns about it.
+    src_dir = Path(__file__).resolve().parent.parent
+    return f"PYTHONPATH={shlex.quote(str(src_dir))} {shlex.quote(sys.executable)} -m devstatus.cli guard --cc-hook"
+
+
+def _blocking(cmd: str) -> str:
+    """Make a guard hook fail closed: Claude Code only blocks on exit 2, so any other failure becomes 2."""
+    return (
+        f"{cmd}; rc=$?; [ $rc -eq 0 ] || [ $rc -eq 2 ] || "
+        "{ echo \"DevStatus guard could not run (exit $rc); install devstatus or re-run devstatus init.\" >&2; exit 2; }; "
+        "exit $rc"
+    )
+
+
+def check_hook_command(store: ProjectStore, cmd: str) -> None:
+    """Prove the hook command really enforces: a probe edit of `.devstatus/config.json` must be blocked (exit 2).
+
+    Checking only that the command starts is not enough: a command that runs but does nothing exits 0,
+    which Claude Code treats as "allow".
+    """
+    env = dict(os.environ, CLAUDE_PROJECT_DIR=str(store.workspace_root))
+    probe = json.dumps(
+        {
+            "hook_event_name": "PreToolUse",
+            "cwd": str(store.workspace_root),
+            "tool_name": "Edit",
+            "tool_input": {"file_path": ".devstatus/config.json"},
+        }
+    )
+    try:
+        proc = subprocess.run(
+            ["/bin/sh", "-c", cmd],
+            input=probe,
+            capture_output=True,
+            text=True,
+            cwd=str(store.workspace_root),
+            env=env,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValidationError("HOOK_COMMAND_BROKEN", f"Hook command could not run: {exc}") from exc
+    if proc.returncode != 2 or "FORGED_EVIDENCE_BLOCKED" not in proc.stderr:
+        tail = (proc.stderr or proc.stdout).strip().splitlines()[-1:] or ["no output"]
+        raise ValidationError(
+            "HOOK_COMMAND_BROKEN",
+            f"Hook command `{cmd}` did not block a probe edit of .devstatus/config.json "
+            f"(exit {proc.returncode}: {tail[0]}). Install devstatus (e.g. `pipx install .`) and re-run "
+            "`devstatus init --host cc`.",
+        )
+
+
+def install_claude_code_hooks(store: ProjectStore) -> Path:
+    """Idempotently merge SessionStart, PreToolUse, and Stop hooks into .claude/settings.json."""
+    settings_path = store.workspace_root / ".claude" / "settings.json"
+    settings, _ = load_json_file(settings_path) if settings_path.is_file() else ({}, "")
+
+    hook_cmd = _claude_hook_command(store)
+    check_hook_command(store, hook_cmd)
+    hooks_cfg = settings.setdefault("hooks", {})
+    if not isinstance(hooks_cfg, dict):
+        hooks_cfg = {}
+        settings["hooks"] = hooks_cfg
+
+    # Context hooks stay non-blocking (a failure must not lock the user out of prompting);
+    # guard hooks fail closed so a broken install cannot silently disable the guards.
+    desired = {
+        "SessionStart": ("", hook_cmd),
+        "UserPromptSubmit": ("", hook_cmd),
+        "PreToolUse": ("Edit|Write|MultiEdit|NotebookEdit|Bash", _blocking(hook_cmd)),
+        "Stop": ("", _blocking(hook_cmd)),
+    }
+
+    for event_name, (matcher, cmd) in desired.items():
+        existing_list = hooks_cfg.get(event_name)
+        if not isinstance(existing_list, list):
+            existing_list = []
+
+        filtered: List[Dict[str, Any]] = []
+        for group in existing_list:
+            if not isinstance(group, dict):
+                continue
+            inner = [
+                h
+                for h in group.get("hooks", [])
+                if not (isinstance(h, dict) and "devstatus" in str(h.get("command", "")) and "guard" in str(h.get("command", "")))
+            ]
+            if inner:
+                filtered.append({**group, "hooks": inner})
+
+        entry: Dict[str, Any] = {"hooks": [{"type": "command", "command": cmd, "timeout": 15}]}
+        if matcher:
+            entry["matcher"] = matcher
+        filtered.append(entry)
+        hooks_cfg[event_name] = filtered
+
+    # Native permission rules: block Edit/Write tools (and shell redirects Claude Code checks) on evidence.
+    # A leading "/" is relative to the session's root directory, so start sessions at the repository root.
+    permissions = settings.setdefault("permissions", {})
+    if not isinstance(permissions, dict):
+        permissions = {}
+        settings["permissions"] = permissions
+    deny = permissions.get("deny")
+    deny_list: List[str] = [str(x) for x in deny] if isinstance(deny, list) else []
+    for rule in CLAUDE_DENY_RULES:
+        if rule not in deny_list:
+            deny_list.append(rule)
+    permissions["deny"] = deny_list
+
+    # Mark Claude Code sessions as agent sessions so owner-only controls are refused (see policy.py).
+    env_cfg = settings.setdefault("env", {})
+    if isinstance(env_cfg, dict):
+        env_cfg.setdefault("DEVSTATUS_AGENT", "1")
+
+    atomic_write_json(settings_path, settings, pretty=True)
+    return settings_path
+
+
+def install_agents_md(store: ProjectStore) -> Path:
+    """Idempotently write or update the static prompt-cache-safe protocol block in AGENTS.md."""
+    agents_path = store.workspace_root / "AGENTS.md"
+    if agents_path.is_file():
+        existing = agents_path.read_text(encoding="utf-8")
+        if _AGENTS_BEGIN in existing and _AGENTS_END in existing:
+            start = existing.index(_AGENTS_BEGIN)
+            end = existing.index(_AGENTS_END) + len(_AGENTS_END)
+            pieces = [p for p in (existing[:start].rstrip(), _AGENTS_BLOCK.strip(), existing[end:].lstrip()) if p]
+            updated = "\n\n".join(pieces) + "\n"
+        else:
+            updated = existing.rstrip() + "\n\n" + _AGENTS_BLOCK
+    else:
+        updated = "# Repository Agent Guidelines\n\n" + _AGENTS_BLOCK
+
+    atomic_write_bytes(agents_path, updated.encode("utf-8"))
+    return agents_path
+
+
+def install_hermes_skill(store: ProjectStore, *, hermes_home: Optional[Path] = None) -> Path:
+    """Write procedural SKILL.md into .hermes/skills/devstatus/SKILL.md (or custom hermes_home)."""
+    base = hermes_home.resolve() if hermes_home is not None else (store.workspace_root / ".hermes")
+    skill_path = base / "skills" / "devstatus" / "SKILL.md"
+    atomic_write_bytes(skill_path, _HERMES_SKILL_MD.encode("utf-8"))
+    return skill_path
+
+
+def parse_host_list(raw_hosts: Iterable[str]) -> List[str]:
+    selected: List[str] = []
+    for chunk in raw_hosts:
+        for part in chunk.split(","):
+            name = part.strip().lower()
+            if not name:
+                continue
+            if name == "all":
+                for h in ("cc", "codex", "hermes"):
+                    if h not in selected:
+                        selected.append(h)
+            elif name in ("cc", "claude", "claude-code"):
+                if "cc" not in selected:
+                    selected.append("cc")
+            elif name in SUPPORTED_HOSTS:
+                if name not in selected:
+                    selected.append(name)
+            else:
+                raise ValidationError("UNKNOWN_HOST", f"Unknown host '{name}'. Supported hosts: cc, codex, hermes, all.")
+    return selected
+
+
+def install_hosts(
+    store: ProjectStore,
+    hosts: Iterable[str],
+    *,
+    hermes_home: Optional[Path] = None,
+) -> Dict[str, str]:
+    installed: Dict[str, str] = {}
+    for h in parse_host_list(hosts):
+        if h == "cc":
+            p = install_claude_code_hooks(store)
+            installed["cc"] = str(p.relative_to(store.workspace_root))
+            ag = install_agents_md(store)
+            installed.setdefault("agents_md", str(ag.relative_to(store.workspace_root)))
+        elif h == "codex":
+            ag = install_agents_md(store)
+            installed["codex"] = str(ag.relative_to(store.workspace_root))
+        elif h == "hermes":
+            sk = install_hermes_skill(store, hermes_home=hermes_home)
+            try:
+                installed["hermes"] = str(sk.relative_to(store.workspace_root))
+            except ValueError:
+                installed["hermes"] = str(sk)
+    return installed
+
+
+def _session_state_path(store: ProjectStore, session_id: str) -> Optional[Path]:
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", session_id).strip("-.")[:100]
+    if not safe:
+        return None
+    return store.runtime_dir / "hook-sessions" / f"{safe}.json"
+
+
+def _save_session_brief(store: ProjectStore, session_id: str, task_id: str, brief: str) -> None:
+    path = _session_state_path(store, session_id)
+    if path is None:
+        return
+    atomic_write_json(
+        path,
+        {"task_id": task_id, "brief_sha256": sha256_bytes(brief.encode("utf-8")), "brief": brief},
+        pretty=False,
+        mode=0o600,
+    )
+    cutoff = time.time() - _SESSION_STATE_TTL_SECONDS
+    for old in path.parent.glob("*.json"):
+        try:
+            if old.stat().st_mtime < cutoff:
+                old.unlink()
+        except OSError:
+            pass
+
+
+def _brief_update(store: ProjectStore, session_id: str, task_id: str, brief: str) -> Optional[str]:
+    """Return text to inject before a prompt only when the task brief changed since this session last saw it."""
+    path = _session_state_path(store, session_id)
+    last: Dict[str, Any] = {}
+    if path is not None and path.is_file():
+        try:
+            last, _ = load_json_file(path)
+        except DevStatusError:
+            last = {}
+    if last.get("task_id") == task_id and last.get("brief_sha256") == sha256_bytes(brief.encode("utf-8")):
+        return None
+    _save_session_brief(store, session_id, task_id, brief)
+    if last.get("task_id") != task_id or not isinstance(last.get("brief"), str):
+        return brief
+    old_lines = last["brief"].splitlines()
+    new_lines = brief.splitlines()
+    changed = [line for line in new_lines if line not in set(old_lines)]
+    cleared = [line for line in old_lines if line not in set(new_lines)]
+    if not changed and not cleared:
+        return None
+    out = ["[DevStatus] Task state changed since your last prompt:", *changed]
+    out += [f"No longer true: {line}" for line in cleared if not any(line.split(":", 1)[0] == c.split(":", 1)[0] for c in changed)]
+    return "\n".join(out)
+
+
+def handle_claude_code_hook(store_dir: Path, raw_stdin: str, *, as_json: bool = False) -> int:
+    """Handle Claude Code lifecycle hook JSON payload (SessionStart, UserPromptSubmit, PreToolUse, Stop)."""
+    raw = raw_stdin.strip()
+    try:
+        raw_payload: Any = loads_strict(raw) if raw else {}
+    except DevStatusError:
+        return EXIT_OK
+    if not isinstance(raw_payload, dict):
+        return EXIT_OK
+    payload: Dict[str, Any] = raw_payload
+
+    event_name = str(payload.get("hook_event_name") or "")
+    hook_cwd = Path(str(payload["cwd"])).resolve() if isinstance(payload.get("cwd"), str) else store_dir
+
+    try:
+        store = open_store(hook_cwd)
+    except ValidationError:
+        return EXIT_OK
+
+    try:
+        task_id: Optional[str] = infer_task_id(store, None)
+    except ValidationError:
+        task_id = None
+
+    session_id = str(payload.get("session_id") or "")
+
+    try:
+        return _dispatch_hook(store, event_name, payload, task_id, hook_cwd, session_id, as_json)
+    except IntegrityError as exc:
+        if event_name in ("PreToolUse", "Stop"):
+            # Exit codes other than 2 are non-blocking for Claude Code: a damaged journal must not switch guards off.
+            raise BlockedError(
+                "JOURNAL_INTEGRITY_BLOCKED",
+                f"DevStatus state is damaged ({exc.code}: {exc.message}); ask the owner to inspect it.",
+            ) from exc
+        raise
+
+
+def _dispatch_hook(
+    store: ProjectStore,
+    event_name: str,
+    payload: Dict[str, Any],
+    task_id: Optional[str],
+    hook_cwd: Path,
+    session_id: str,
+    as_json: bool,
+) -> int:
+    if event_name == "SessionStart":
+        if task_id is not None:
+            brief = render_brief(assemble_handoff(store, task_id))
+            print(brief)
+            _save_session_brief(store, session_id, task_id, brief)
+        return EXIT_OK
+
+    if event_name == "UserPromptSubmit":
+        if task_id is not None:
+            update = _brief_update(store, session_id, task_id, render_brief(assemble_handoff(store, task_id)))
+            if update:
+                print(update)
+        return EXIT_OK
+
+    if event_name == "PreToolUse":
+        tool_name = str(payload.get("tool_name") or "")
+        tool_input = payload.get("tool_input") or {}
+        if tool_name in ("Edit", "Write", "MultiEdit", "NotebookEdit") and isinstance(tool_input, dict):
+            file_path = tool_input.get("file_path") or tool_input.get("notebook_path") or tool_input.get("path")
+            if isinstance(file_path, str) and file_path.strip():
+                res = check_write_guard(store, task_id, file_path, base_dir=hook_cwd)
+                if as_json:
+                    print(json.dumps(res, separators=(",", ":"), ensure_ascii=False))
+        elif tool_name == "Bash" and isinstance(tool_input, dict) and isinstance(tool_input.get("command"), str):
+            res = check_bash_guard(store, tool_input["command"])
+            if as_json:
+                print(json.dumps(res, separators=(",", ":"), ensure_ascii=False))
+        return EXIT_OK
+
+    if event_name == "Stop":
+        if payload.get("stop_hook_active") is True:
+            return EXIT_OK
+        res = check_stop_guard(store, task_id)
+        if as_json:
+            print(json.dumps(res, separators=(",", ":"), ensure_ascii=False))
+        return EXIT_OK
+
+    return EXIT_OK
