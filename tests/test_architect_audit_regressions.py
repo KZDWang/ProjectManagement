@@ -11,28 +11,19 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parents[1]
-CLI = str(ROOT / "devstatus")
-sys.path.insert(0, str(ROOT / "src"))
-
+from helpers import git_init_sample
 from devstatus import EXIT_BLOCKED, EXIT_OK
 from devstatus.cache import StateCache
 from devstatus.cli import entrypoint, run_cli
 from devstatus.errors import BlockedError, ValidationError
 from devstatus.git_ops import GIT_BIN
+from devstatus.guard import check_stop_guard, check_write_guard
+from devstatus.handoff import assemble_handoff
 from devstatus.journal import SNAPSHOT_INTERVAL, TaskJournal
-from devstatus.service import (
-    assemble_handoff,
-    check_stop_guard,
-    check_write_guard,
-    claim_task,
-    create_task,
-    set_task_control,
-)
 from devstatus.store import init_store, open_store
+from devstatus.tasks import claim_task, create_task, set_task_control
 from devstatus.verify import run_verification
 from devstatus.workspace import path_matches_rule
-from test_workspace_and_portfolio import git_init_sample
 
 
 class ArchitectAuditRegressionTests(unittest.TestCase):
@@ -65,7 +56,7 @@ class ArchitectAuditRegressionTests(unittest.TestCase):
         (self.repo / "src/core/extra.py").write_text("BONUS = 10\n")
 
         ver = run_verification(self.store, "CALC-1", [])
-        self.assertEqual(ver["status"], "VALID_PASS")
+        self.assertEqual(ver.status, "VALID_PASS")
 
         # Now run `git add` -> receipt MUST remain VALID_PASS!
         subprocess.run([GIT_BIN, "add", "src/core/calc.py", "src/core/extra.py"], cwd=self.repo, check=True)
@@ -78,7 +69,7 @@ class ArchitectAuditRegressionTests(unittest.TestCase):
         after_commit = assemble_handoff(self.store, "CALC-1")
         self.assertEqual(after_commit["verification"]["status"], "VALID_PASS")
         closed = set_task_control(self.store, "CALC-1", "CLOSED", reason="Clean commit after verify")
-        self.assertEqual(closed["control"]["state"], "CLOSED")
+        self.assertEqual(closed.control.state, "CLOSED")
 
     def test_p0_2_dummy_verify_command_blocked_and_positional_task_cli_works(self) -> None:
         create_task(
@@ -90,9 +81,9 @@ class ArchitectAuditRegressionTests(unittest.TestCase):
         )
         # Agent tries to forge a passing receipt by running `python3 -c "pass"` instead of verify_cmd!
         forged = run_verification(self.store, "CALC-2", [sys.executable, "-c", "pass"])
-        self.assertEqual(forged["verdict"], "PASS")
-        self.assertEqual(forged["applicability"], "COMMAND_MISMATCH")
-        self.assertEqual(forged["status"], "STALE_PASS")
+        self.assertEqual(forged.verdict, "PASS")
+        self.assertEqual(forged.applicability, "COMMAND_MISMATCH")
+        self.assertEqual(forged.status, "STALE_PASS")
 
         with self.assertRaises(BlockedError) as stop_blk:
             check_stop_guard(self.store, "CALC-2")

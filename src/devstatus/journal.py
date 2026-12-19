@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import copy
-from pathlib import Path
 import secrets
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -184,7 +183,6 @@ def _apply_event_to_acc(
         if ref not in acc["rows"] and ref not in acc["scheduled"]:
             raise ValidationError("UNKNOWN_EVENT_REF", f"Cannot {kind.lower()} unknown event '{ref}'.")
         if ref in acc["scheduled"]:
-            pk = acc["scheduled"][ref]["kind"]
             if kind == "UNDO":
                 raise ValidationError("WRONG_UNDO_TARGET", "UNDO only applies to CHOOSE events.")
             del acc["scheduled"][ref]

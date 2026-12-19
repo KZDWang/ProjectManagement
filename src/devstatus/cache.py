@@ -257,8 +257,8 @@ class StateCache:
                     self._conn.execute("DELETE FROM events_fts WHERE task_id = ?", (task_id,))
                     start_idx = 0
 
-                to_meta = []
-                to_fts = []
+                to_meta: List[Tuple[str, int, str]] = []
+                to_fts: List[Tuple[str, str, str, str, str, str, str, str]] = []
                 for ev in events[start_idx:]:
                     item = ev.get("item", {})
                     ev_id = str(item.get("id", ""))

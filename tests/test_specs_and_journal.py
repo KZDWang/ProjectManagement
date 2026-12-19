@@ -2,19 +2,15 @@
 from __future__ import annotations
 
 from pathlib import Path
-import sys
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
-
+from helpers import git_init_sample
 from devstatus.errors import BlockedError, IntegrityError
 from devstatus.journal import SNAPSHOT_INTERVAL, TaskJournal
-from devstatus.service import create_task, set_task_control
 from devstatus.specs import inspect_specs, record_spec_decision
 from devstatus.store import init_store
-from test_workspace_and_portfolio import git_init_sample
+from devstatus.tasks import create_task
 
 
 class SpecsAndJournalTests(unittest.TestCase):

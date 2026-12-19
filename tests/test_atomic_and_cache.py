@@ -3,14 +3,11 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import sys
 import tempfile
 import time
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
-
+import helpers  # noqa: F401
 from devstatus.atomic import (
     atomic_write_json,
     clean_stale_pending,

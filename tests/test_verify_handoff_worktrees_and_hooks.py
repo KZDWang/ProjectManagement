@@ -7,33 +7,28 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from typing import Any, Dict, Optional
 import unittest
 from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
-
+from helpers import git_init_sample
 from devstatus import EXIT_BLOCKED, EXIT_INVALID_ARGS, EXIT_OK
 from devstatus.cli import entrypoint, run_cli
 from devstatus.errors import BlockedError
 from devstatus.git_ops import GIT_BIN
-from devstatus.journal import TaskJournal
-from devstatus.service import (
+from devstatus.guard import check_stop_guard, check_write_guard
+from devstatus.handoff import (
     AgentSlot,
     BRIEF_MAX_CHARS,
     HANDOFF_BUDGET_BYTES,
     assemble_handoff,
-    check_stop_guard,
-    check_write_guard,
-    claim_task,
-    create_task,
     render_brief,
-    set_task_control,
 )
+from devstatus.journal import TaskJournal
 from devstatus.specs import record_spec_decision
 from devstatus.store import init_store, open_store
+from devstatus.tasks import claim_task, create_task, set_task_control
 from devstatus.verify import run_verification
-from test_workspace_and_portfolio import git_init_sample
 
 
 class VerifyHandoffWorktreeAndHooksTests(unittest.TestCase):
@@ -70,8 +65,8 @@ class VerifyHandoffWorktreeAndHooksTests(unittest.TestCase):
 
         # Run real verification command -> VALID_PASS
         ver = run_verification(self.store, "T-01", [sys.executable, "tests/check_csv.py"])
-        self.assertEqual(ver["status"], "VALID_PASS")
-        self.assertEqual(ver["applicability"], "MATCH")
+        self.assertEqual(ver.status, "VALID_PASS")
+        self.assertEqual(ver.applicability, "MATCH")
 
         # Out-of-scope edit does NOT invalidate scoped receipt!
         (self.repo / "src/unrelated.py").write_text("FLAG = False\n")
@@ -94,7 +89,7 @@ class VerifyHandoffWorktreeAndHooksTests(unittest.TestCase):
         # Re-verifying restores VALID_PASS and permits task close
         run_verification(self.store, "T-01", [])
         closed = set_task_control(self.store, "T-01", "CLOSED", reason="Shipped and verified")
-        self.assertEqual(closed["control"]["state"], "CLOSED")
+        self.assertEqual(closed.control.state, "CLOSED")
 
     def test_handoff_32kib_budget_brief_cap_and_agent_slot(self) -> None:
         journal = TaskJournal(self.store, "T-01")
@@ -117,7 +112,7 @@ class VerifyHandoffWorktreeAndHooksTests(unittest.TestCase):
         # AgentSlot unchanged digest suppression
         slot = AgentSlot()
 
-        def poll(prev_sha: str | None) -> dict:
+        def poll(prev_sha: Optional[str]) -> Dict[str, Any]:
             p = assemble_handoff(self.store, "T-01")
             if prev_sha == p["state_sha256"]:
                 return {"unchanged": True, "state_sha256": prev_sha}

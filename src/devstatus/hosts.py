@@ -1,20 +1,23 @@
-"""Inversion-of-Control (IoC) host integrations for Claude Code, OpenAI Codex, and Hermes Agent."""
+"""Inversion-of-Control (IoC) host integrations and runtime hook handlers for Claude Code, Codex, and Hermes."""
 from __future__ import annotations
 
-import shutil
+import json
 from pathlib import Path
+import shutil
 from typing import Any, Dict, Iterable, List, Optional
 
-from .atomic import atomic_write_bytes, atomic_write_json, load_json_file
-from .errors import ValidationError
-from .store import ProjectStore
+from . import EXIT_OK
+from .atomic import atomic_write_bytes, atomic_write_json, load_json_file, loads_strict
+from .errors import DevStatusError, ValidationError
+from .guard import check_stop_guard, check_write_guard
+from .handoff import assemble_handoff, render_brief
+from .store import ProjectStore, infer_task_id, open_store
 
 SUPPORTED_HOSTS = frozenset({"cc", "codex", "hermes"})
 
 _AGENTS_BEGIN = "<!-- devstatus:begin -->"
 _AGENTS_END = "<!-- devstatus:end -->"
 
-# Static, zero-timestamp Tier-0 protocol block — 100% prompt-cache friendly!
 _AGENTS_BLOCK = f"""{_AGENTS_BEGIN}
 ## DevStatus Task & Evidence Protocol
 
@@ -72,8 +75,7 @@ Use `devstatus` whenever working in a repository containing `.devstatus/` so han
 
 def _claude_hook_command(store: ProjectStore) -> str:
     """Resolve a subdirectory-safe command string for Claude Code settings.json."""
-    local_launcher = store.workspace_root / "devstatus"
-    if local_launcher.is_file():
+    if (store.workspace_root / "devstatus").is_file():
         return '"$CLAUDE_PROJECT_DIR"/devstatus guard --cc-hook'
     if shutil.which("devstatus"):
         return "devstatus guard --cc-hook"
@@ -83,10 +85,7 @@ def _claude_hook_command(store: ProjectStore) -> str:
 def install_claude_code_hooks(store: ProjectStore) -> Path:
     """Idempotently merge SessionStart, PreToolUse, and Stop hooks into .claude/settings.json."""
     settings_path = store.workspace_root / ".claude" / "settings.json"
-    if settings_path.is_file():
-        settings, _ = load_json_file(settings_path)
-    else:
-        settings = {}
+    settings, _ = load_json_file(settings_path) if settings_path.is_file() else ({}, "")
 
     hook_cmd = _claude_hook_command(store)
     hooks_cfg = settings.setdefault("hooks", {})
@@ -95,21 +94,12 @@ def install_claude_code_hooks(store: ProjectStore) -> Path:
         settings["hooks"] = hooks_cfg
 
     desired = {
-        "SessionStart": {
-            "matcher": "",
-            "command": hook_cmd,
-        },
-        "PreToolUse": {
-            "matcher": "Edit|Write|MultiEdit|NotebookEdit",
-            "command": hook_cmd,
-        },
-        "Stop": {
-            "matcher": "",
-            "command": hook_cmd,
-        },
+        "SessionStart": ("", hook_cmd),
+        "PreToolUse": ("Edit|Write|MultiEdit|NotebookEdit", hook_cmd),
+        "Stop": ("", hook_cmd),
     }
 
-    for event_name, spec in desired.items():
+    for event_name, (matcher, cmd) in desired.items():
         existing_list = hooks_cfg.get(event_name)
         if not isinstance(existing_list, list):
             existing_list = []
@@ -126,17 +116,9 @@ def install_claude_code_hooks(store: ProjectStore) -> Path:
             if inner:
                 filtered.append({**group, "hooks": inner})
 
-        entry: Dict[str, Any] = {
-            "hooks": [
-                {
-                    "type": "command",
-                    "command": spec["command"],
-                    "timeout": 15,
-                }
-            ]
-        }
-        if spec["matcher"]:
-            entry["matcher"] = spec["matcher"]
+        entry: Dict[str, Any] = {"hooks": [{"type": "command", "command": cmd, "timeout": 15}]}
+        if matcher:
+            entry["matcher"] = matcher
         filtered.append(entry)
         hooks_cfg[event_name] = filtered
 
@@ -152,9 +134,7 @@ def install_agents_md(store: ProjectStore) -> Path:
         if _AGENTS_BEGIN in existing and _AGENTS_END in existing:
             start = existing.index(_AGENTS_BEGIN)
             end = existing.index(_AGENTS_END) + len(_AGENTS_END)
-            before_part = existing[:start].rstrip()
-            after_part = existing[end:].lstrip()
-            pieces = [p for p in (before_part, _AGENTS_BLOCK.strip(), after_part) if p]
+            pieces = [p for p in (existing[:start].rstrip(), _AGENTS_BLOCK.strip(), existing[end:].lstrip()) if p]
             updated = "\n\n".join(pieces) + "\n"
         else:
             updated = existing.rstrip() + "\n\n" + _AGENTS_BLOCK
@@ -191,10 +171,7 @@ def parse_host_list(raw_hosts: Iterable[str]) -> List[str]:
                 if name not in selected:
                     selected.append(name)
             else:
-                raise ValidationError(
-                    "UNKNOWN_HOST",
-                    f"Unknown host '{name}'. Supported hosts: cc, codex, hermes, all.",
-                )
+                raise ValidationError("UNKNOWN_HOST", f"Unknown host '{name}'. Supported hosts: cc, codex, hermes, all.")
     return selected
 
 
@@ -205,8 +182,7 @@ def install_hosts(
     hermes_home: Optional[Path] = None,
 ) -> Dict[str, str]:
     installed: Dict[str, str] = {}
-    resolved = parse_host_list(hosts)
-    for h in resolved:
+    for h in parse_host_list(hosts):
         if h == "cc":
             p = install_claude_code_hooks(store)
             installed["cc"] = str(p.relative_to(store.workspace_root))
@@ -222,3 +198,54 @@ def install_hosts(
             except ValueError:
                 installed["hermes"] = str(sk)
     return installed
+
+
+def handle_claude_code_hook(store_dir: Path, raw_stdin: str, *, as_json: bool = False) -> int:
+    """Handle Claude Code lifecycle hook JSON payload (SessionStart, PreToolUse, Stop)."""
+    raw = raw_stdin.strip()
+    try:
+        raw_payload: Any = loads_strict(raw) if raw else {}
+    except DevStatusError:
+        return EXIT_OK
+    if not isinstance(raw_payload, dict):
+        return EXIT_OK
+    payload: Dict[str, Any] = raw_payload
+
+    event_name = str(payload.get("hook_event_name") or "")
+    hook_cwd = Path(str(payload["cwd"])).resolve() if isinstance(payload.get("cwd"), str) else store_dir
+
+    try:
+        store = open_store(hook_cwd)
+    except ValidationError:
+        return EXIT_OK
+
+    try:
+        task_id: Optional[str] = infer_task_id(store, None)
+    except ValidationError:
+        task_id = None
+
+    if event_name == "SessionStart":
+        if task_id is not None:
+            print(render_brief(assemble_handoff(store, task_id)))
+        return EXIT_OK
+
+    if event_name == "PreToolUse":
+        tool_name = str(payload.get("tool_name") or "")
+        tool_input = payload.get("tool_input") or {}
+        if tool_name in ("Edit", "Write", "MultiEdit", "NotebookEdit") and isinstance(tool_input, dict):
+            file_path = tool_input.get("file_path") or tool_input.get("notebook_path") or tool_input.get("path")
+            if isinstance(file_path, str) and file_path.strip():
+                res = check_write_guard(store, task_id, file_path, base_dir=hook_cwd)
+                if as_json:
+                    print(json.dumps(res, separators=(",", ":"), ensure_ascii=False))
+        return EXIT_OK
+
+    if event_name == "Stop":
+        if payload.get("stop_hook_active") is True:
+            return EXIT_OK
+        res = check_stop_guard(store, task_id)
+        if as_json:
+            print(json.dumps(res, separators=(",", ":"), ensure_ascii=False))
+        return EXIT_OK
+
+    return EXIT_OK

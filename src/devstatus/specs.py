@@ -1,7 +1,7 @@
 """Specification version tracking, adoption chain (DRAFT vs ADOPT), bi-temporal queries, and Markdown link validation."""
 from __future__ import annotations
 
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import unquote
@@ -10,7 +10,6 @@ from .atomic import (
     append_jsonl_line,
     atomic_write_bytes,
     atomic_write_json,
-    digest,
     file_lock,
     has_bidi_override,
     load_json_file,

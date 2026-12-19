@@ -3,33 +3,14 @@ from __future__ import annotations
 
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "src"))
-
+from helpers import git_init_sample
 from devstatus.git_ops import GIT_BIN
 from devstatus.store import infer_task_id, init_store
-from devstatus.service import create_task
+from devstatus.tasks import create_task
 from devstatus.workspace import capture_workspace, diff_against_manifest
-
-
-def git_init_sample(path: Path, files: dict[str, str], *, with_remote: bool = True) -> None:
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run([GIT_BIN, "init", "-q", "-b", "main"], cwd=path, check=True)
-    subprocess.run([GIT_BIN, "config", "user.name", "Test User"], cwd=path, check=True)
-    subprocess.run([GIT_BIN, "config", "user.email", "test@example.com"], cwd=path, check=True)
-    if with_remote:
-        subprocess.run([GIT_BIN, "remote", "add", "origin", "https://github.com/example/real-project.git"], cwd=path, check=True)
-    for rel, content in files.items():
-        full = path / rel
-        full.parent.mkdir(parents=True, exist_ok=True)
-        full.write_text(content, encoding="utf-8")
-    if files:
-        subprocess.run([GIT_BIN, "add", "."], cwd=path, check=True)
-        subprocess.run([GIT_BIN, "commit", "-qm", "Initial commit"], cwd=path, check=True)
 
 
 class WorkspaceAndPortfolioTests(unittest.TestCase):

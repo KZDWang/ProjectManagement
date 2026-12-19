@@ -114,7 +114,9 @@ def read_shared_controls(store: ProjectStore) -> Dict[str, Dict[str, Any]]:
     try:
         doc, _ = load_json_file(store.controls_file)
         controls = doc.get("controls", {})
-        return controls if isinstance(controls, dict) else {}
+        if not isinstance(controls, dict):
+            return {}
+        return {str(k): v for k, v in controls.items() if isinstance(v, dict)}
     except Exception:
         return {}
 
@@ -312,13 +314,15 @@ def infer_task_id(store: ProjectStore, explicit_task: Optional[str] = None) -> s
         try:
             claims_doc, _ = load_json_file(store.claims_file)
             wt = store.worktree_id
-            claimed = [
-                tid
-                for tid, info in claims_doc.get("claims", {}).items()
-                if info.get("worktree") == wt and tid in known
-            ]
-            if len(claimed) == 1:
-                return claimed[0]
+            raw_claims = claims_doc.get("claims")
+            if isinstance(raw_claims, dict):
+                claimed = [
+                    str(tid)
+                    for tid, info in raw_claims.items()
+                    if isinstance(info, dict) and info.get("worktree") == wt and tid in known
+                ]
+                if len(claimed) == 1:
+                    return claimed[0]
         except Exception:
             pass
 

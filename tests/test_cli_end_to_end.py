@@ -6,14 +6,11 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from typing import Optional
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
-CLI = str(ROOT / "devstatus")
-sys.path.insert(0, str(ROOT / "src"))
-
+from helpers import CLI, git_init_sample
 from devstatus import EXIT_BLOCKED, EXIT_CORRUPTED, EXIT_INVALID_ARGS, EXIT_OK, EXIT_RETRYABLE
-from test_workspace_and_portfolio import git_init_sample
 
 
 class CliEndToEndTests(unittest.TestCase):
@@ -31,7 +28,7 @@ class CliEndToEndTests(unittest.TestCase):
             },
         )
 
-    def cli(self, *args: str, expected_code: int = EXIT_OK, stdin_text: str | None = None) -> subprocess.CompletedProcess[str]:
+    def cli(self, *args: str, expected_code: int = EXIT_OK, stdin_text: Optional[str] = None) -> subprocess.CompletedProcess[str]:
         proc = subprocess.run(
             [sys.executable, CLI, "-C", str(self.repo), *args],
             input=stdin_text,

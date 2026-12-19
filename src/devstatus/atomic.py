@@ -12,7 +12,7 @@ import re
 import secrets
 import stat
 import unicodedata
-from typing import Any, Dict, Iterator, List, Tuple
+from typing import Any, Dict, Iterator, List, Tuple, Union
 
 from .errors import IntegrityError, ValidationError
 
@@ -103,7 +103,7 @@ def _unique_object_pairs(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
     return result
 
 
-def loads_strict(raw: bytes | str) -> Any:
+def loads_strict(raw: Union[bytes, bytearray, str]) -> Any:
     try:
         text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
         return json.loads(text, object_pairs_hook=_unique_object_pairs)
