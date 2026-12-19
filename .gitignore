@@ -1,4 +1,17 @@
-.local/
-.test-*/
+# Python packaging & bytecode
 __pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+.eggs/
+.venv/
+venv/
+
+# Local runtime & temporary directories
+.local/
+.devstatus/local/
+.pytest_cache/
+.coverage
 .DS_Store
