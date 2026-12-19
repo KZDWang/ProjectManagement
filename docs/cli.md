@@ -1,95 +1,31 @@
-# Command reference
+# Command Reference
 
-Run commands from the DevStatus root. Begin with [the four local examples](getting-started.md). The supported portfolio contains only registered synthetic projects.
+All subcommands accept `-C <dir>` / `--cwd <dir>` before the subcommand and `--json` for structured machine output. When `[TASK_ID]` is omitted, DevStatus infers it from:
+1. Active claim for the current `git worktree`
+2. Current Git branch name (e.g. `feat/T-01-export` -> `T-01`)
+3. Sole open task in the project
 
-## Inspect a project
+## Subcommands
 
-| Command | Result |
+| Command | Purpose |
 | --- | --- |
-| `./status` | JSON for the single checkout binding in `binding.json` and `projects.json`. The optional local record follows `receipt.schema.json`. |
-| `./project-status PROJECT CHANGE` | Current inputs, historical verification, decisions, observed runtime and access scope. |
-| `./project-docs PROJECT CHANGE [PURPOSE [VERSION]]` | Current and previous versions, decisions, source integrity and trial records. A purpose filter limits coverage. |
-| `./project-check PROJECT CHANGE` | Independent check of changed files, declared dependencies and required test evidence. |
-| `./project-handoff PROJECT CHANGE` | A read-only summary built from original records. |
-| `./project-rehearse PROJECT CHANGE` | Rebuild the handoff in a temporary directory, compare it, then dispose of that directory. |
-
-The five project commands above also accept a trailing `--text`. Check both the exit code and the result fields. See [Verification](verification.md).
-
-## Work with a journal
-
-```sh
-./project-work reports T-01 show
-printf '%s\n' '{"request":"resume templates T-01 [spec]"}' | ./project-work ask
-```
-
-`ask` reads one JSON object and `ask-loop` accepts a stream. See [Agent integration](agent-integration.md) for polling, read budgets and the retention policy.
-
-The following operations use `./project-work PROJECT CHANGE OPERATION`. Except for `show`, pass one JSON object on standard input. Do not send the sample placeholders literally.
-
-| Operation | Input and effect |
-| --- | --- |
-| `show` | No input. Return the full view, cursor, head and current control state. |
-| `at` | `{"as_of":"2026-01-02T12:00:00Z"}` selects effective time. Supply `known_at` to limit what was recorded by a given time. |
-| `event` | `{"id":"s1","head":"<head>"}` selects one visible event at a checked head. |
-| `append` | Supply a fresh `cursor` and an `item`. Creates an ordered local record after validation. |
-| `rebuild` | Supply the current `cursor`. Rebuild derived state from the original records. |
-| `adopt` | Supply a current `cursor` and an explicit `approval` for a synthetic document. |
-
-### Event example
-
-Only use authorized synthetic data. Read the cursor from the latest successful view. On a conflict, inspect the new view before deciding what to do.
-
-```json
-{
-  "cursor": "<cursor>",
-  "item": {
-    "id": "r1",
-    "actor": "registrar",
-    "kind": "REGISTER",
-    "object": "preview",
-    "text": "Preview two columns locally"
-  }
-}
-```
-
-A registrar defines objects and goals. A worker can record a choice, attempt or check. A paired `START` and `RESULT` connects a result to its original attempt. Verify the receipt for an unresolved attempt before retrying. An owner sets decisions and limits or withdraws them by reference. The journal validates actor, event type, scope, input version and references. These roles model a local exercise.
-
-Document approval is separate. A synthetic approval includes the exact `handoff.scope`, owner, authority, author, decision ID, purpose, track, version, text, quote, reason and predecessor. For example, the following is an approval shape for an unused demo purpose.
-
-```json
-{
-  "cursor": "<cursor>",
-  "approval": {
-    "scope": {"project": "templates", "change": "T-01", "target": "templates-local"},
-    "actor": "owner", "authority": "SYNTHETIC_B_APPROVAL", "by": "sample-owner",
-    "id": "format1", "purpose": "format", "track": "demo", "version": "v1",
-    "body": "Show the number in column two.",
-    "quote": "Use a number in the preview.", "reason": "Distinguish similar records.",
-    "supersedes": null
-  }
-}
-```
-
-A later approval must identify the end of the replacement chain. Optional effective and expiry times narrow its validity. Expiry does not restore an earlier decision. A draft or working choice does not change the adopted version.
-
-## Isolated CSV exercise
-
-This optional exercise uses a separately initialized local profile. It requires an installed, verified repository guard with no active maintenance task. Initializing a profile creates a new exercise and changes the active binding. Do this only with the maintainer's permission. Profiles from older releases are not reused.
-
-| Mode | Record events | Run a local CSV trial |
-| --- | --- | --- |
-| `READ` | No | No |
-| `READ_TRIAL` | No | Yes |
-| `CAPTURE` | Yes | No |
-| `CAPTURE_TRIAL` | Yes | Yes |
-
-The following example writes synthetic records and runs a local trial. The first split fails on the comma inside the title. The retry uses a CSV reader on the same row.
-
-```sh
-./project-work drill-init CAPTURE_TRIAL "Harbor Reports"
-printf '%s\n' 'Harbor Reports, use number in the preview. Do not publish. Try a comma split with title "Cloud,South".' | ./project-work drill
-printf '%s\n' 'Harbor Reports, retest the same row with a standard CSV reader.' | ./project-work drill
-./project-work drill-readonly
-```
-
-Omit the business argument during authorized initialization to include both Harbor Reports and Spruce Templates. Name the business in each request when both are enabled. Use plain English and quote example titles. The limited exercise grammar recognizes explicit choices, pauses, questions and retention restrictions. It cannot authorize changes to the main version or an external release. Inspect the returned proof and permissions before proceeding.
+| `devstatus init [--project NAME] [--repo ID=PATH ...] [--host cc,codex,hermes\|all]` | Initialize `.devstatus/` and optionally install host hooks/skills. |
+| `devstatus task new <ID> <TITLE> [--scope GLOB ...] [--depends-on ID ...] [--require-spec PURPOSE ...] [--verify-cmd CMD] [--claim]` | Create a task contract in `.devstatus/tasks/<ID>/task.json`. |
+| `devstatus task list` | List all tasks, verification states, and active worktree claims. |
+| `devstatus task show [TASK_ID]` | Display current task status (human capsule or `--json` packet). |
+| `devstatus task claim [TASK_ID] [--owner NAME] [--force]` | Atomically claim task in `<git-common-dir>/devstatus/claims.json` and check for cross-worktree scope collisions. |
+| `devstatus task release [TASK_ID] [--force]` | Release worktree claim. |
+| `devstatus task pause [TASK_ID] -r <REASON> [--by NAME]` | Pause task; blocks further writes via `guard`. |
+| `devstatus task resume [TASK_ID] [-r REASON]` | Lift pause and return task to `ACTIVE`. |
+| `devstatus task close [TASK_ID] [-r REASON] [--force]` | Close task (requires `VALID_PASS` receipt unless `--force`). |
+| `devstatus task reopen [TASK_ID] [-r REASON]` | Reopen a closed task. |
+| `devstatus spec adopt [-t TASK_ID] <FILE> [--purpose NAME] [--version VER] [--no-copy]` | Validate Markdown links/anchors and formally adopt specification version. |
+| `devstatus spec draft [-t TASK_ID] <FILE> [--purpose NAME] [--version VER]` | Record a draft specification without overriding adopted versions. |
+| `devstatus spec show [TASK_ID] [--as-of TS] [--known-at TS]` | Inspect spec adoption chain with optional bi-temporal cutoffs. |
+| `devstatus log [-t TASK_ID] [MSG] [--failed TXT] [--choice TXT] [--decision TXT] [--limit ACTION] [--next TXT]` | Append progress notes, failed attempts, working choices, or restrictions to `events.jsonl`. |
+| `devstatus verify [-t TASK_ID] [--timeout SEC] [-- CMD ...]` | Run test command with before/after file hashing and write `receipt.json`. |
+| `devstatus brief [TASK_ID] [--if-changed SHA256]` | Output ≤1,500-char (~400-token) prompt-cache-safe capsule. |
+| `devstatus handoff [TASK_ID] [--if-changed SHA256] [--unbounded]` | Output ≤32 KiB proof-carrying handoff JSON packet. |
+| `devstatus guard [-t TASK_ID] [--write PATH] [--stop] [--cc-hook]` | Enforce pause, scope, worktree claim, forged-evidence, and completion gates. |
+| `devstatus search <QUERY> [-t TASK_ID] [--limit N]` | Sub-millisecond SQLite FTS5 search across failed attempts and decisions. |
+| `devstatus history [TASK_ID] [--as-of TS] [--known-at TS]` | Inspect ordered journal events and bi-temporal projections. |

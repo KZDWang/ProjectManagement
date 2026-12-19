@@ -1,0 +1,136 @@
+"""End-to-end subprocess tests exercising the `./devstatus` CLI across every subcommand and exit code."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = str(ROOT / "devstatus")
+sys.path.insert(0, str(ROOT / "src"))
+
+from devstatus import EXIT_BLOCKED, EXIT_CORRUPTED, EXIT_INVALID_ARGS, EXIT_OK, EXIT_RETRYABLE
+from test_workspace_and_portfolio import git_init_sample
+
+
+class CliEndToEndTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.repo = Path(self._tmp.name) / "demo-app"
+        git_init_sample(
+            self.repo,
+            {
+                "docs/spec.md": "# Auth Spec\n\n## Token Rotation\nRotate refresh tokens on every exchange.\n",
+                "src/auth/tokens.py": "def rotate(tok):\n    return tok + '-v1'\n",
+                "src/billing/invoice.py": "PRICE = 100\n",
+                "tests/test_tokens.py": "import sys\nsys.path.insert(0, 'src')\nfrom auth.tokens import rotate\nassert rotate('a') == 'a-v1'\n",
+            },
+        )
+
+    def cli(self, *args: str, expected_code: int = EXIT_OK, stdin_text: str | None = None) -> subprocess.CompletedProcess[str]:
+        proc = subprocess.run(
+            [sys.executable, CLI, "-C", str(self.repo), *args],
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(
+            proc.returncode,
+            expected_code,
+            f"cmd={args}\nstdout={proc.stdout}\nstderr={proc.stderr}",
+        )
+        return proc
+
+    def test_full_human_and_agent_cli_workflow(self) -> None:
+        # 1. Init with hosts
+        init_res = json.loads(self.cli("init", "--host", "cc,codex,hermes", "--json").stdout)
+        self.assertTrue(init_res["created"])
+        self.assertIn("cc", init_res["hosts_installed"])
+
+        # 2. Task creation + claim + list
+        self.cli(
+            "task",
+            "new",
+            "AUTH-1",
+            "Implement refresh token rotation",
+            "--scope",
+            "src/auth/**",
+            "--scope",
+            "tests/**",
+            "--require-spec",
+            "spec",
+            "--verify-cmd",
+            f"{sys.executable} tests/test_tokens.py",
+            "--claim",
+        )
+        listed = json.loads(self.cli("task", "list", "--json").stdout)
+        self.assertEqual(len(listed["tasks"]), 1)
+        self.assertIsNotNone(listed["tasks"][0]["claim"])
+
+        # 3. Before adopting required spec, guard blocks task continuation (EXIT_BLOCKED = 2)
+        self.cli("guard", expected_code=EXIT_BLOCKED)
+
+        # 4. Adopt spec -> guard passes
+        self.cli("spec", "adopt", "docs/spec.md", "--version", "v1")
+        spec_info = json.loads(self.cli("spec", "show", "--json").stdout)
+        self.assertEqual(spec_info["status"], "OK")
+        self.cli("guard", expected_code=EXIT_OK)
+
+        # 5. Log failed attempt, working choice, and search via FTS5
+        self.cli("log", "--failed", "Stateless JWT could not revoke stolen refresh tokens", "--next", "Store rotation family ID")
+        self.cli("log", "--choice", "Use SHA-256 token family hash")
+        hits = json.loads(self.cli("search", "stolen refresh", "--json").stdout)["hits"]
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["outcome"], "FAILED")
+
+        # 6. Optimistic concurrency mismatch returns EXIT_RETRYABLE (3)
+        err_retry = json.loads(
+            self.cli("log", "Stale cursor write", "--cursor", "0" * 64, "--json", expected_code=EXIT_RETRYABLE).stdout
+        )
+        self.assertEqual(err_retry["error_code"], "CURSOR_MISMATCH")
+        self.assertTrue(err_retry["retryable"])
+
+        # 7. Failing verify exits with EXIT_BLOCKED (2), passing verify exits EXIT_OK (0)
+        self.cli("verify", "--", sys.executable, "-c", "import sys; sys.exit(1)", expected_code=EXIT_BLOCKED)
+        self.cli("verify", "--", sys.executable, "tests/test_tokens.py", expected_code=EXIT_OK)
+
+        # 8. Brief & handoff --if-changed polling
+        hnd = json.loads(self.cli("handoff", "--json").stdout)
+        self.assertTrue(hnd["can_continue"])
+        unchanged = json.loads(self.cli("handoff", "--if-changed", hnd["state_sha256"]).stdout)
+        self.assertEqual(unchanged, {"unchanged": True, "task_id": "AUTH-1", "state_sha256": hnd["state_sha256"]})
+
+        # 9. Pause blocks writes with EXIT_BLOCKED (2); resume unblocks; out-of-scope write blocked with EXIT_BLOCKED (2)
+        self.cli("task", "pause", "-r", "Security audit hold")
+        blocked_json = json.loads(
+            self.cli("guard", "--write", "src/auth/tokens.py", "--json", expected_code=EXIT_BLOCKED).stdout
+        )
+        self.assertEqual(blocked_json["error_code"], "TASK_PAUSED")
+
+        self.cli("task", "resume", "-r", "Audit cleared")
+        self.cli("guard", "--write", "src/auth/tokens.py", expected_code=EXIT_OK)
+        self.cli("guard", "--write", "src/billing/invoice.py", expected_code=EXIT_BLOCKED)
+
+        # 10. Close & reopen
+        self.cli("task", "close", "-r", "Shipped")
+        self.cli("guard", "--write", "src/auth/tokens.py", expected_code=EXIT_BLOCKED)
+        self.cli("task", "reopen", "-r", "Follow-up tweak")
+        self.cli("guard", "--write", "src/auth/tokens.py", expected_code=EXIT_OK)
+
+        # 11. Tampering with journal file triggers EXIT_CORRUPTED (5)
+        events_file = self.repo / ".git/devstatus/journals/AUTH-1/events.jsonl"
+        events_file.write_text("{corrupted-json\n")
+        corrupt_out = json.loads(self.cli("history", "--json", expected_code=EXIT_CORRUPTED).stdout)
+        self.assertEqual(corrupt_out["exit_code"], EXIT_CORRUPTED)
+
+        # 12. Unknown task returns EXIT_INVALID_ARGS (4)
+        self.cli("task", "show", "NOPE-99", expected_code=EXIT_INVALID_ARGS)
+
+
+if __name__ == "__main__":
+    unittest.main()
