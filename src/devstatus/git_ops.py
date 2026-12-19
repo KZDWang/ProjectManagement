@@ -102,8 +102,31 @@ class RepoIndexListing:
     conflicts: Set[str]
 
 
+_EPHEMERAL_UNTRACKED_DIRS = frozenset(
+    {
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".hypothesis",
+        ".tox",
+        ".nox",
+    }
+)
+_EPHEMERAL_UNTRACKED_FILES = frozenset({".DS_Store", ".coverage"})
+
+
 def _is_internal_devstatus_path(rel_path: str) -> bool:
     return rel_path == ".devstatus" or rel_path.startswith(".devstatus/")
+
+
+def _is_ephemeral_untracked_cache(rel_path: str) -> bool:
+    """Ignore untracked bytecode/test-runner cache byproducts even when .gitignore is absent."""
+    parts = rel_path.split("/")
+    if any(seg in _EPHEMERAL_UNTRACKED_DIRS for seg in parts[:-1]):
+        return True
+    leaf = parts[-1]
+    return leaf in _EPHEMERAL_UNTRACKED_FILES or leaf.endswith((".pyc", ".pyo"))
 
 
 def list_repo_files(repo_root: Path) -> RepoIndexListing:
@@ -135,7 +158,12 @@ def list_repo_files(repo_root: Path) -> RepoIndexListing:
         if not raw_path:
             continue
         rel_path = os.fsdecode(raw_path)
-        if _is_internal_devstatus_path(rel_path) or rel_path in tracked or rel_path in conflicts:
+        if (
+            _is_internal_devstatus_path(rel_path)
+            or _is_ephemeral_untracked_cache(rel_path)
+            or rel_path in tracked
+            or rel_path in conflicts
+        ):
             continue
         untracked.add(rel_path)
 

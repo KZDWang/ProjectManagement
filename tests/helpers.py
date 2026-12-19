@@ -22,6 +22,7 @@ def git_init_sample(path: Path, files: Dict[str, str], *, with_remote: bool = Tr
     subprocess.run([GIT_BIN, "init", "-q", "-b", "main"], cwd=path, check=True)
     subprocess.run([GIT_BIN, "config", "user.name", "Test User"], cwd=path, check=True)
     subprocess.run([GIT_BIN, "config", "user.email", "test@example.com"], cwd=path, check=True)
+    subprocess.run([GIT_BIN, "config", "core.excludesfile", ""], cwd=path, check=True)
     if with_remote:
         subprocess.run(
             [GIT_BIN, "remote", "add", "origin", "https://github.com/example/real-project.git"],
