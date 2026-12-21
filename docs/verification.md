@@ -1,14 +1,18 @@
 # Verification & Exit Codes
 
+## Personal evidence
+
+Personal verification writes logs and receipts to the external user store and disables Git recovery snapshots. It pins the original specification source by hash. A change to that source invalidates the evidence. The command itself runs in the checkout with the caller's permissions. DevStatus requests that Python skip bytecode generation, but a test runner can still write files. Review commands and use isolation where required.
+
 ## How Receipt Freshness Works
 
 `devstatus verify [TASK_ID] -- <cmd>` executes five steps:
 
 1. **Pre-run snapshot**: Hashes every file in the task's declared `scope` (or the entire workspace outside `.devstatus/` if unscoped) and records active `ADOPT`ed specification hashes (`spec_pins`).
-2. **Command execution**: Runs `<cmd>` with `DEVSTATUS_TASK=<TASK_ID>` and captures combined `stdout`/`stderr` to `<git-common-dir>/devstatus/logs/<TASK_ID>/`.
+2. **Command execution**: Runs `<cmd>` with `DEVSTATUS_TASK=<TASK_ID>` and captures combined `stdout`/`stderr` to the active runtime log directory.
 3. **Post-run snapshot**: Re-hashes inputs immediately after `<cmd>` exits. If files mutated during the test run (`input_sha256 != end_input_sha256`), the receipt is marked `unstable: true` and `FAIL`.
-4. **Git-clean receipt**: Writes `.devstatus/tasks/<TASK_ID>/receipt.json` containing the file manifest, spec pins, exit code, and a compact `failure_tail` (on failure).
-5. **Last-green snapshot (VALID_PASS only)**: Writes the passing working tree as a Git tree object (from a copy of the index, so your index and HEAD are untouched), pins it at `refs/devstatus/green/<TASK_ID>`, and stores its IDs in `receipt.last_green`. A failing run keeps the previous `last_green`. Snapshots live only in the local clone.
+4. **Git-clean receipt**: Writes the active task’s `receipt.json` containing the file manifest, spec pins, exit code, and a compact `failure_tail` (on failure).
+5. **Last-green snapshot (team mode, VALID_PASS only)**: Writes the passing working tree as a Git tree object (from a copy of the index, so your index and HEAD are untouched), pins it at `refs/devstatus/green/<TASK_ID>`, and stores its IDs in `receipt.last_green`. A failing run keeps the previous `last_green`. Snapshots live only in the local clone.
 
 If a sandbox prevents Git from saving a snapshot, the test evidence keeps its own verdict. Check `snapshot_warning` in the verification report, brief or handoff verification section, and `green_error` in the receipt for the cause. CI lists the warning separately. With no saved snapshot, diff and rewind are unavailable. If the receipt references an older snapshot, these commands still target that older run and require its objects in this clone. A later successful snapshot clears the warning.
 
@@ -38,6 +42,12 @@ Use `--verify-input '**'` for all visible files of the default repository or `--
 - `devstatus diff [--stat]`: in-scope changes since the last passing run, including new and deleted files.
 - `devstatus rewind [--yes]`: restores those files. Without `--yes` it only lists them. With `--yes` it checks the task is writable (not paused, not claimed elsewhere, no write limit), pins the current state to `refs/devstatus/backup/<TASK_ID>`, and prints an undo command limited to the rewound paths (it runs from any directory).
 - Only the latest snapshot is kept reachable, so `git gc` can reclaim older ones. Files ignored by your global `core.excludesFile` are never snapshotted.
+
+## Inspect one run against its original requirements
+
+`devstatus acceptance show TASK` reports the current `status.criteria` and `status.gaps` separately from the recorded `evaluations`. Match each run's `plan_revision` to the corresponding entry in `versions` to read the text, mappings and reviewer at that time. Each run refers to the exact plan by digest. A criterion revision counts changes to its wording or membership. Plan revisions also include planning and review events.
+
+The verifier records the base command and exit code, per-check results, input and output hashes, and up to 40 in-scope paths reported as pending by Git at the start. Those files can include earlier edits by other people. An agent-session marker reflects the caller's environment. Older runs may have no recorded evaluation. Historical summaries describe recorded outcomes only. Current acceptance is recomputed from the live inputs, reviewed plan and latest evidence. A changed plan requires fresh review and verification even for shared checks.
 
 ## Change and acceptance checks
 

@@ -309,7 +309,7 @@ def check_hook_command(store: ProjectStore, cmd: str) -> None:
             "HOOK_COMMAND_BROKEN",
             f"Hook command `{cmd}` did not block a probe edit of .devstatus/config.json "
             f"(exit {proc.returncode}: {tail[0]}). Install devstatus (e.g. `pipx install .`) and re-run "
-            "`devstatus init --host cc`.",
+            "`devstatus init --team --host cc`.",
         )
 
 
@@ -445,6 +445,7 @@ def install_hosts(
     *,
     hermes_home: Optional[Path] = None,
 ) -> Dict[str, str]:
+    store.require_team("host installation")
     installed: Dict[str, str] = {}
     for h in parse_host_list(hosts):
         if h == "cc":

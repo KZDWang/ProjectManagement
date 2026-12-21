@@ -224,7 +224,7 @@ class ArchitectAuditRegressionTests(unittest.TestCase):
             "from devstatus.cli import entrypoint\nentrypoint()\n"
         )
         launcher.chmod(0o755)
-        run_cli(["-C", str(self.repo), "init", "--host", "cc"])
+        run_cli(["-C", str(self.repo), "init", "--team", "--host", "cc"])
         settings = json.loads((self.repo / ".claude/settings.json").read_text())
         cmd_str = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
         self.assertIn("$CLAUDE_PROJECT_DIR", cmd_str)

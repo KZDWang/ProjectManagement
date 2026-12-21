@@ -8,7 +8,7 @@ from typing import Callable, Optional, Sequence
 
 from . import EXIT_INVALID_ARGS, __version__
 from . import commands as c
-from .atomic import load_json_file
+from .atomic import digest, load_json_file
 from .errors import BlockedError, DevStatusError
 from .policy import permitted, require_access
 
@@ -23,9 +23,12 @@ def _run_optional(args: argparse.Namespace, cwd: Path) -> int:
         from .migration import cmd_migration
 
         return cmd_migration(args, cwd)
-    from .records import cmd_record
+    from .records import cmd_capture, cmd_connect, cmd_record
 
-    return cmd_record(args, cwd)
+    if args.subcommand == "connect":
+        return cmd_connect(args, cwd)
+
+    return cmd_capture(args, cwd) if args.subcommand == "capture" else cmd_record(args, cwd)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -35,6 +38,9 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Everyday handoff
   brief [TASK]    Read current decisions, scope, blockers and the next step.
+  resume [TASK]   Prepare a read-only handoff for a fresh agent.
+  connect [TASK]  Preview automatic handoff and capture hooks for a trusted client.
+  capture TASK    Collect observations from an authorized host session.
   log TEXT        Save a checkpoint and --next step. Cite decisions with --evidence.
   verify [TASK]   Run the pinned check and record evidence for these inputs.
 
@@ -56,8 +62,26 @@ Run devstatus COMMAND --help for arguments.""",
     parser.add_argument("-C", "--cwd", default=".", help="Run as if started in <cwd>.")
     sub = parser.add_subparsers(dest="subcommand", metavar="COMMAND")
 
+    connect = sub.add_parser("connect", description="Print task-bound hook settings for owner review. Installs nothing.")
+    connect.add_argument("task_id", nargs="?", help="Task ID. Refuse ambiguous selection.")
+    connect.add_argument("--host", choices=("codex", "cc"), default="codex", help="Codex (default) or Claude Code.")
+    connect.add_argument("--event", nargs=2, help=argparse.SUPPRESS)
+    connect.set_defaults(handler=_run_optional)
+
+    capture = sub.add_parser("capture", description="Read live Codex JSON lines from stdin or follow one Paseo agent. No transcript is saved.")
+    capture.add_argument("task_id", help="Explicit task for this session.")
+    capture_actions = capture.add_mutually_exclusive_group()
+    capture_actions.add_argument("--hook", action="store_true", help="Read one post-tool or Stop hook with a matching cwd silently.")
+    capture_actions.add_argument("--paseo", metavar="AGENT_ID",
+                                 help="Owner: follow new tools from one local Paseo agent by full ID until Ctrl+C.")
+    capture_actions.add_argument("--show", action="store_true", help="Inspect local observations for this work round.")
+    capture_actions.add_argument("--clear", action="store_true", help="Owner: clear local observations for this work round.")
+    capture.add_argument("--json", action="store_true", help="Print JSON.")
+    capture.set_defaults(handler=_run_optional)
+
     # 1. init
-    p_init = sub.add_parser("init", description="Initialize .devstatus/ in a Git repo or multi-repo workspace.")
+    p_init = sub.add_parser("init", description="Use private storage by default. Existing shared projects stay shared.")
+    p_init.add_argument("--team", action="store_true", help="Create repository contracts. Required for project integrations.")
     p_init.add_argument("--preview", action="store_true", help="Detect local project and host hints without writing.")
     p_init.add_argument("--project", help="Explicit project identifier.")
     p_init.add_argument("--repo", action="append", default=[], metavar="ID=REL_PATH", help="Multi-repo mapping.")
@@ -141,11 +165,16 @@ Run devstatus COMMAND --help for arguments.""",
 
     admission = sub.add_parser("acceptance", description="Define criteria, plan checks and review their coverage.")
     admission.set_defaults(handler=c.cmd_acceptance)
-    admission.add_argument("action", choices=("define", "plan", "review", "show"))
+    admission.add_argument("action", choices=("define", "update", "plan", "review", "show"))
     admission.add_argument("task_id")
     admission.add_argument("--by")
-    admission.add_argument("--criterion", action="append", default=[], metavar="ID=TEXT")
-    admission.add_argument("--check", action="append", default=[], metavar="CRITERION.CHECK=COMMAND")
+    admission.add_argument("--criterion", action="append", default=[], metavar="ID=TEXT",
+                           help="Define the full list or update one criterion as its owner.")
+    admission.add_argument("--remove", action="append", default=[], metavar="ID",
+                           help="Retire one criterion with update.")
+    admission.add_argument("--check", action="append", default=[], metavar="ID=COMMAND")
+    admission.add_argument("--map", dest="mappings", action="append", default=[], metavar="CHECK=A,B",
+                           help="Map a check to criteria. Defaults to the check ID before the first dot.")
     admission.add_argument("--test-file", action="append", default=[], help="Test file to pin for independent review.")
     admission.add_argument("--json", action="store_true")
 
@@ -212,8 +241,10 @@ Run devstatus COMMAND --help for arguments.""",
     p_ver.set_defaults(handler=c.cmd_verify)
 
     # 6. brief & status
-    for alias in ("brief", "status"):
-        p_b = sub.add_parser(alias, description="Print <=1,500-char prompt-cache-safe handoff capsule.")
+    for alias in ("brief", "status", "resume"):
+        description = ("Prepare read-only instructions and a brief for a fresh session." if alias == "resume"
+                       else "Print a handoff brief of up to 1,500 characters.")
+        p_b = sub.add_parser(alias, description=description)
         p_b.add_argument("task_id", nargs="?", help="Task ID.")
         p_b.add_argument("--if-changed", metavar="STATE_SHA256", help="Suppress duplicate output when unchanged.")
         p_b.add_argument("--json", action="store_true", help="Output JSON.")
@@ -325,6 +356,8 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
         parser.print_help()
         return EXIT_INVALID_ARGS
     root = Path(args.cwd).resolve()
+    if args.subcommand == "connect" and args.event and digest(str(root)) != args.event[0]:
+        return 0  # A shared client may invoke this observer in an unrelated checkout.
     require_access(root)
     for directory in (root, *root.parents):
         if not permitted(directory):

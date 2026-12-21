@@ -340,7 +340,9 @@ def diff_against_manifest(current_files: Dict[str, str], recorded_files: Dict[st
     return {"added": added, "modified": modified, "deleted": deleted}
 
 
-def changed_paths_in_scope(store: ProjectStore, task: TaskRecord, *, limit: int = 40) -> List[str]:
+def changed_paths_in_scope(
+    store: ProjectStore, task: TaskRecord, *, limit: int = 40, include_last_commit: bool = True,
+) -> List[str]:
     """In-scope paths the agent is working on, qualified like snapshot keys (used to recall failures elsewhere).
 
     Uses uncommitted changes first; if everything was already committed, falls back to the HEAD commit's files.
@@ -362,4 +364,5 @@ def changed_paths_in_scope(store: ProjectStore, task: TaskRecord, *, limit: int 
                     return found
         return found
 
-    return _collect(list_changed_paths) or _collect(last_commit_paths)
+    pending = _collect(list_changed_paths)
+    return pending or (_collect(last_commit_paths) if include_last_commit else [])

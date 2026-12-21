@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .errors import BlockedError
 
-# Claude Code sets CLAUDECODE=1 for Bash tool commands; `devstatus init --host ...` also writes
+# Claude Code sets CLAUDECODE=1 for Bash tool commands; `devstatus init --team --host ...` also writes
 # DEVSTATUS_AGENT=1 into the host's session environment where the host supports it.
 _AGENT_ENV_MARKERS = ("DEVSTATUS_AGENT", "CLAUDECODE")
 

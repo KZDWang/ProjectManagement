@@ -8,22 +8,22 @@ import sys
 from typing import Any, Dict, Optional
 
 from . import EXIT_OK
-from .acceptance import history, needs_plan, revise
+from .acceptance import needs_plan, revise
 from .atomic import load_json_file, safe_display
 from .cache import StateCache
 from .errors import BlockedError, ValidationError
 from .evidence import material_pins
 from .guard import check_read_guard, check_stop_guard, check_task_writable, check_write_guard
-from .handoff import assemble_handoff, related_failures, render_brief
+from .handoff import assemble_handoff, related_failures, render_brief, render_resume
 from .hosts import describe_hints, describe_proposal, handle_claude_code_hook, install_hosts, project_hints, propose_task
 from .journal import TaskJournal
 from .journal_replay import HUMAN_ONLY_EVENT_KINDS
 from .policy import require_human, running_in_agent_session
 from .snapshots import changes_since_green, diff_since_green, green_warning, rewind_to_green
 from .specs import inspect_specs, record_spec_decision
-from .store import ProjectStore, infer_task_id, init_store, open_store
+from .store import ProjectStore, infer_task_id, init_personal, init_store, open_store
 from .tasks import claim_task, create_task, list_tasks, load_task, release_task, set_task_control, set_verify
-from .verify import replay_receipt, retest_closed, run_verification
+from .verify import acceptance_report, replay_receipt, retest_closed, run_verification
 from .workspace import capture_workspace, changed_paths_in_scope
 
 
@@ -60,9 +60,11 @@ def cmd_init(args: argparse.Namespace, cwd: Path) -> int:
             print_json({"preview": True, **hints})
         else:
             print(describe_hints(hints))
-            print("No changes. For Codex or Paseo use devstatus init --host codex.")
+            print("No changes. Use init for private state or init --team for repository contracts.")
         return EXIT_OK
     require_human("init")
+    if not args.team and (args.host or args.repo or args.hermes_home):
+        raise ValidationError("TEAM_OPT_IN_REQUIRED", "Use init --team to authorize repository setup and host changes.")
     repos_map: Optional[Dict[str, str]] = None
     if args.repo:
         repos_map = {}
@@ -72,40 +74,27 @@ def cmd_init(args: argparse.Namespace, cwd: Path) -> int:
             rid, _, rel = item.partition("=")
             repos_map[rid.strip()] = rel.strip()
 
-    store, created = init_store(cwd, project_name=args.project, repositories=repos_map)
+    if args.team:
+        store, created = init_store(cwd, project_name=args.project, repositories=repos_map)
+    else:
+        store, created = init_personal(cwd, args.project)
     hints = project_hints(store)
-    prompted = created and not args.host and not args.json and sys.stdin.isatty() and sys.stdout.isatty()
-    if prompted:
-        print(describe_hints(hints))
-        choice = input("Add instructions (codex or paseo), hooks (cc), or a skill (hermes)? Enter skips: ").strip()
-        if choice:
-            args.host = [choice]
     installed_hosts: Dict[str, str] = {}
     if args.host:
         h_home = Path(args.hermes_home).expanduser() if args.hermes_home else None
         installed_hosts = install_hosts(store, args.host, hermes_home=h_home)
 
     if args.json:
-        print_json(
-            {
-                "ok": True,
-                "created": created,
-                "project": store.project_name,
-                "workspace_root": str(store.workspace_root),
-                "contract_dir": str(store.contract_dir),
-                "runtime_dir": str(store.runtime_dir),
-                "repositories": {k: str(v) for k, v in store.repositories.items()},
-                "hosts_installed": installed_hosts,
-                "detected": hints,
-            }
-        )
+        print_json({
+            "ok": True, "created": created, "mode": store.mode, "project": store.project_name,
+            "workspace_root": str(store.workspace_root), "contract_dir": str(store.contract_dir),
+            "runtime_dir": str(store.runtime_dir), "hosts_installed": installed_hosts, "detected": hints,
+            "repositories": {k: str(v) for k, v in store.repositories.items()},
+        })
     else:
-        verb = "Initialized" if created else "Reconciled"
-        print(f"{verb} DevStatus project '{store.project_name}' at {store.workspace_root}")
-        print(f"  Git-tracked contracts : {store.contract_dir}")
-        print(f"  Worktree-shared state : {store.runtime_dir}")
-        if not prompted:
-            print("  " + describe_hints(hints))
+        print(f"{'Initialized' if created else 'Using'} {store.mode} project '{store.project_name}' at {store.workspace_root}")
+        print(f"  Contracts: {store.contract_dir}\n  Runtime: {store.runtime_dir}")
+        print("  " + describe_hints(hints))
         if not store.list_task_ids():
             print('  Next: devstatus propose "Goal" path/to/file')
         if installed_hosts:
@@ -241,15 +230,17 @@ def cmd_task(args: argparse.Namespace, cwd: Path) -> int:
 def cmd_acceptance(args: argparse.Namespace, cwd: Path) -> int:
     store = open_store(cwd)
     task = load_task(store, args.task_id)
+    if ((args.criterion and args.action not in ("define", "update")) or (args.remove and args.action != "update")
+            or ((args.check or args.mappings or args.test_file) and args.action != "plan")):
+        raise ValidationError("INVALID_ITEM", "Use criterion options with define/update and check options with plan.")
     if args.action == "show":
-        packet = assemble_handoff(store, task.id)
-        print_json({"versions": history(store, task), "status": packet["verification"]["acceptance"]})
+        print_json(acceptance_report(store, task))
     else:
         check_task_writable(store, task.id, action="revise acceptance")
         if not args.by:
             raise ValidationError("MISSING_AUTHOR", "Identify the author or reviewer with --by.")
-        items = args.criterion if args.action == "define" else args.check
-        print_json(revise(store, task, args.action, args.by, items, args.test_file))
+        print_json(revise(store, task, args.action, args.by, args.criterion or args.check, args.test_file,
+                          mappings=args.mappings, remove=args.remove))
     return EXIT_OK
 
 
@@ -386,6 +377,8 @@ def cmd_log(args: argparse.Namespace, cwd: Path) -> int:
 
 def cmd_verify(args: argparse.Namespace, cwd: Path) -> int:
     store = open_store(cwd)
+    if args.base:
+        store.require_team("verify --base")
     raw_cmd = list(args.cmd or [])
     explicit_tid = args.task_id
     # REMAINDER captures flags after a positional task. Never consume a command's own --json after "--".
@@ -432,6 +425,8 @@ def cmd_verify(args: argparse.Namespace, cwd: Path) -> int:
         )
         if registration:
             print(f"Registered {len(registration['paths'])} committed paths. Review and commit the task records for CI.")
+        if store.personal:
+            print("Local evidence only. Personal mode does not create Git recovery snapshots.")
         if report.snapshot_warning:
             print(f"Warning: {report.snapshot_warning} See receipt.json (green_error).")
         if report.failure_tail:
@@ -448,9 +443,11 @@ def cmd_verify(args: argparse.Namespace, cwd: Path) -> int:
 def cmd_brief(args: argparse.Namespace, cwd: Path) -> int:
     store = open_store(cwd, read_only=True)
     if not args.task_id and not store.list_task_ids():
+        if args.subcommand == "resume":
+            raise BlockedError("NO_TASKS", "No task to resume. Ask the owner to register one first.")
         message = 'No registered task. Suggest files with devstatus propose "Goal" path/to/file for owner review.'
         if args.json:
-            print_json({"status": "NO_TASKS", "can_continue": False, "allowed_actions": ["read"], "brief": message})
+            print_json({"mode": store.mode, "status": "NO_TASKS", "can_continue": False, "allowed_actions": ["read"], "brief": message})
         else:
             print(message)
         return EXIT_OK
@@ -460,18 +457,15 @@ def cmd_brief(args: argparse.Namespace, cwd: Path) -> int:
         if args.json:
             print_json({"unchanged": True, "task_id": tid, "state_sha256": packet["state_sha256"]}, compact=True)
         return EXIT_OK
-    capsule = render_brief(packet)
+    capsule = render_resume(packet) if args.subcommand == "resume" else render_brief(packet)
     if args.json:
-        print_json(
-            {
-                "unchanged": False,
-                "task_id": tid,
-                "state_sha256": packet["state_sha256"],
-                "can_continue": packet["can_continue"],
-                "brief": capsule,
-                "snapshot_warning": packet.get("verification", {}).get("snapshot_warning"),
-            }
-        )
+        fields = ["mode", "allowed_actions", "state_sha256", "can_continue"]
+        if args.subcommand == "resume":
+            fields.extend(["worktree", "branch", "execution", "blockers", "next_step"])
+        print_json({
+            **{key: packet[key] for key in fields}, "unchanged": False, "task_id": tid,
+            "brief": capsule, "snapshot_warning": packet.get("verification", {}).get("snapshot_warning"),
+        })
     else:
         print(capsule)
     return EXIT_OK
@@ -623,6 +617,7 @@ def cmd_impact(args: argparse.Namespace, cwd: Path) -> int:
     from .impact import audit_changes, register_changes, update_rules
 
     store = open_store(cwd)
+    store.require_team("impact")
     if args.action == "show":
         print_json(audit_changes(store, args.base))
     elif args.action == "register":
@@ -637,6 +632,7 @@ def cmd_ci(args: argparse.Namespace, cwd: Path) -> int:
     from .impact import audit_changes, run_baseline
 
     store = open_store(cwd)
+    store.require_team("ci")
     if not args.no_run:
         require_human("ci")
     impact = audit_changes(store, args.base)

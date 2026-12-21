@@ -6,7 +6,9 @@ DevStatus is a local Python CLI for coding agents and developers. It uses Git an
 
 ## Try it in another repository
 
-Install once with `uv tool install .` or `pipx install .`. From the target repository run `devstatus init --preview` to inspect project and client hints without changing files. The owner runs `devstatus init` and chooses the integration, or uses `devstatus init --host paseo` for Paseo with Codex.
+Install once with `uv tool install .` or `pipx install .`. Run `devstatus init --preview` to inspect project hints. In a new single repository, `devstatus init` keeps your records outside the checkout. It leaves the working tree, Git metadata, agent instructions and shell configuration alone. Existing shared projects stay shared.
+
+To hand off without installing hooks, give a fresh agent an explicit instruction to run `devstatus resume` in the authorized checkout. It returns a read-only briefing. The agent should explain the goal, a decision and its source, restrictions, verification status and one next action. Review what will be shared before passing a briefing to another client.
 
 Ask your agent to propose a task with `devstatus propose "Goal" path/to/file`. Review the suggested scope and check before running the printed owner command. On reconnect, run `devstatus brief`. See the [walkthrough](docs/getting-started.md).
 
@@ -31,7 +33,7 @@ devstatus log "Quoted fields still need a regression test" --next "Test a comma 
 devstatus verify
 ```
 
-On a new machine, fetch the branch with the task records and run `devstatus brief`. In a checkout of this project use `./devstatus`. Read the current goal, constraints, evidence, and next action before opening files. Inspect a summarized scope using `devstatus handoff` and check the actual target using `devstatus guard --write PATH`.
+Personal state stays on the execution machine and is isolated by checkout and branch. For a shared project, fetch the branch with the team records and run `devstatus brief`. In a checkout of this project use `./devstatus`. Read the current goal, constraints, evidence, and next action before opening files. Inspect a summarized scope using `devstatus handoff` and check the actual target using `devstatus guard --write PATH`.
 
 Use `log` when there is something worth handing off. The command and limits travel with the task. The next session can run `devstatus brief` again. After a file changes, the previous result stays in history and the brief identifies the stale input.
 
@@ -50,20 +52,44 @@ Cite the source of important working decisions with `devstatus log --decision TE
 
 A task can depend on files it cannot edit. Include each [additional verification input](docs/verification.md#read-only-dependencies) with `--verify-input`. Verification grants no permission to merge, push, or release.
 
-Install with `uv tool install .` or `pipx install .`. From the checkout you can run `./devstatus` directly. See [Getting Started](docs/getting-started.md) for host setup and [product scope](docs/product-scope.md) for the design boundary.
+See [Getting Started](docs/getting-started.md) for host setup and [product scope](docs/product-scope.md) for the design boundary.
+
+## Resume before a commit
+
+To supply context automatically, preview `devstatus connect EXP-1` for Codex or `devstatus connect EXP-1 --host cc` for Claude Code. After owner review, the client can load the task on startup, refresh it when it changes, and record supported tool attempts. [Set up one checkout](docs/agent-integration.md#automatic-handoff-for-one-task) without editing project instructions. For another client, pass `devstatus resume EXP-1 --json` to its authorized startup adapter. A current list of pending paths is available even without event capture.
+
+When working on an authorized task, forward one live Codex session from the same checkout. The pipeline consumes the agent's JSON output and prints a capture summary.
+
+```sh
+set -o pipefail
+DEVSTATUS_AGENT=1 codex exec --json "Inspect the CSV export tests without editing" | devstatus capture EXP-1
+devstatus resume EXP-1
+```
+
+For Paseo, the owner can run `devstatus capture EXP-1 --paseo <full-agent-uuid>` in the same directory on the execution machine. Wait for the ready message, then work in that conversation across turns. Ctrl+C stops the subscription. See [Paseo setup](docs/agent-integration.md#follow-a-paseo-conversation) for the supported tools and reconnect behavior.
+
+The next session sees reported failures, interrupted operations, candidate decisions and pending paths when available. Only the verifier can produce a verification receipt. See [optional session capture](docs/agent-integration.md#optional-session-capture) for privacy, limits and host setup.
+
+## Evaluate the agreed behavior
+
+Give each acceptance criterion an ID. Map the tests that demonstrate it, have a different person review coverage, then run `devstatus verify`. A shared test runs once for all linked criteria. `devstatus acceptance show TASK` shows what passed at the time and what still needs evidence today. See the [worked example](docs/release-checks.md).
 
 ## When you need more evidence
 
 | Need | Command |
 | --- | --- |
 | Inspect the full handoff or the reasons for a decision | `handoff`, `history`, `search` |
-| Check a proposed edit or recover from a failing change | `guard`, `diff`, `rewind` |
+| Check a proposed edit or recover from a failing change (team snapshots) | `guard`, `diff`, `rewind` |
 | Adopt a specification or review a required checklist | `spec`, `acceptance` |
 | [Register committed edits](docs/release-checks.md#register-the-change) and check the PR | `impact register TASK --base origin/main`, `ci --base origin/main` |
 
 Existing requirements still apply. A new task can use a pinned test command without setting up formal acceptance. A passing command alone leaves acceptance at `NOT_ACCEPTED`. Add [historical records](docs/legacy-interfaces.md) only when a task uses them. [Legacy migration](docs/migration.md) is a separate offline rehearsal.
 
-## Architecture: Git-Clean Contracts + Worktree-Shared Runtime
+## Where the records live
+
+Personal mode uses `~/.local/state/devstatus` or a dedicated absolute `DEVSTATUS_HOME` outside repositories. Test commands still run in the checkout and can produce files. Personal mode skips Git snapshots. Diff, rewind and PR checks require team mode.
+
+Only use `devstatus init --team` when you want repository contracts. It does not publish your personal records or import a local PASS. The following layout applies to team mode.
 
 ```text
 <your-repo>/
@@ -87,7 +113,7 @@ Existing requirements still apply. A new task can use a pinned test command with
 
 ---
 
-## Host Integrations (`devstatus init --host all`)
+## Host Integrations (`devstatus init --team --host all`)
 
 - **Claude Code (`--host cc`)**: Non-destructively configures `.claude/settings.json`:
   - `SessionStart`: Injects `devstatus brief` on start, `--resume`, `/clear`, and after compaction.
@@ -95,7 +121,7 @@ Existing requirements still apply. A new task can use a pinned test command with
   - `PreToolUse` checks `Read`, `Glob` and `Grep` against project authorization. It blocks writes with exit code `2` when the task is `PAUSED`, claimed by another worktree, out of `scope`, or targeting DevStatus evidence. The Bash hook permits a narrow set of DevStatus operations. Other shell operations need a separately authorized host path.
   - `Stop`: Blocks premature turn completion with exit code `2` if code changed after the last passing `devstatus verify`.
   - `permissions.deny` gets `Edit(/.devstatus/**)` and `Edit(/.git/devstatus/**)`, and `env.DEVSTATUS_AGENT=1` marks sessions as agent sessions so owner-only controls (resume, spec adopt, limits, forced close) are refused.
-- **OpenAI Codex (`--host codex`)**: Installs an invariant 12-line protocol block in `AGENTS.md` (preserving prefix prompt cache) while `.git/devstatus/claims.json` prevents parallel `--worktree` threads from colliding.
+- **OpenAI Codex (`--host codex`)**: Installs a managed protocol block in `AGENTS.md` (preserving prefix prompt cache) while `.git/devstatus/claims.json` prevents parallel `--worktree` threads from colliding.
 - **Hermes Agent (`--host hermes`)**: Generates `.hermes/skills/devstatus/SKILL.md` so Hermes keeps `MEMORY.md` lean while delegating verified task state and FTS5 pitfall search (`devstatus search`) to DevStatus.
 
 ---

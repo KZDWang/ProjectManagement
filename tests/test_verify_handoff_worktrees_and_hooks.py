@@ -169,7 +169,7 @@ class VerifyHandoffWorktreeAndHooksTests(unittest.TestCase):
     def test_cli_host_install_and_cc_hook_protocol_exit_codes(self) -> None:
         # Install all 3 hosts (Claude Code, Codex AGENTS.md, Hermes SKILL.md) twice to verify idempotency
         for _ in range(2):
-            code = run_cli(["-C", str(self.repo), "init", "--host", "all"])
+            code = run_cli(["-C", str(self.repo), "init", "--team", "--host", "all"])
             self.assertEqual(code, EXIT_OK)
 
         cc_settings = json.loads((self.repo / ".claude/settings.json").read_text())

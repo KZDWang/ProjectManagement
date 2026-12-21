@@ -21,14 +21,19 @@ The owner defines versioned criteria. A planner supplies one or more check IDs p
 devstatus task new T "Sort exports" --scope 'src/**' --scope 'tests/**' \
   --require-spec spec --verify-cmd "python3 -m unittest discover -s tests"
 devstatus spec adopt -t T docs/export.md --version v1
-devstatus acceptance define T --by owner --criterion 'sort=Sort exports by numeric ID'
+devstatus acceptance define T --by owner --criterion 'sort=Sort exports by numeric ID' \
+  --criterion 'ties=Preserve the input order for equal IDs'
 devstatus acceptance plan T --by author --test-file tests/test_sort.py \
   --check 'sort.order=python3 -m unittest tests.test_sort.Order' \
-  --check 'sort.ties=python3 -m unittest tests.test_sort.Ties'
+  --check 'stable=python3 -m unittest tests.test_sort.Ties' --map stable=sort,ties
 devstatus acceptance review T --by reviewer
 devstatus verify T
 devstatus acceptance show T
 ```
+
+The order check uses its ID prefix. The stable-order check runs once and supplies evidence for both criteria. Each criterion requires every linked check. Review the actual assertions before confirming coverage.
+
+Use `devstatus acceptance update T --by owner --criterion 'sort=Sort by descending numeric ID'` to revise one item. A new ID adds an item. Use `--remove ties` to retire one, keeping at least one criterion. Only the recorded owner may change the list. `define` replaces the full list and clears the test plan. An update preserves links for active items and clears the coverage review. Refresh the plan if needed, review it and verify again. A planner cannot silently drop a required link.
 
 DevStatus automatically pins the local script for direct invocations such as `python3 tests/check.py`. For module discovery, test runners, wrappers and helpers, list the reviewed implementation files with repeated `--test-file`. Reviewers should check the declared set against what the command actually runs. A command such as `test -f output.csv` carries its own assertion. A review with no identifiable test implementation requires a new plan. If only application code changes, re-run the checks. If the test implementation changes, refresh the plan and obtain a new review.
 

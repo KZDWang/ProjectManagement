@@ -78,6 +78,7 @@ def _pin_tree(repo_root: Path, tree: str, ref: str, message: str, *, chain: bool
 def record_green(store: ProjectStore, task: TaskRecord, stable: Callable[[], bool]) -> Dict[str, Any]:
     """Pin the current working tree of every task repository as the task's last-green snapshot."""
     repos = store.repositories
+    store.require_team("record snapshot")
     target = selected_repos(store, task.scope, task.repositories)
     ref = GREEN_REF_PREFIX + task.id
     pinned: Dict[str, Dict[str, str]] = {}
@@ -121,6 +122,7 @@ def _qualified(store: ProjectStore, rid: str, rel: str) -> str:
 
 def changes_since_green(store: ProjectStore, task: TaskRecord, receipt: Optional[Dict[str, Any]]) -> List[Dict[str, str]]:
     """List in-scope files whose content differs between the last-green snapshot and the working tree now."""
+    store.require_team("Git snapshot diff and rewind")
     green = _require_green(receipt)
     repos = store.repositories
     known = set(repos)

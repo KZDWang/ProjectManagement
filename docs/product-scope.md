@@ -2,6 +2,23 @@
 
 **Goal** — A developer or coding agent can resume one authorized change, tell what is settled, see the remaining risks and reproduce the evidence. A repository, Git and Python are enough.
 
+In an authorized checkout, a fresh agent should identify the goal, effective decisions and their sources, limits, evidence and next step in under a minute. Default personal setup and handoff must leave project files, Git metadata and client settings untouched. Sharing and client installation are explicit choices.
+
+## One task through four stages
+
+| Stage | Question | Record |
+| --- | --- | --- |
+| Task | What change did the owner authorize? | A short objective, optional detail, scope and limits. |
+| Acceptance criteria | What observable behavior would satisfy it? | The owner's versioned statements, each with a stable ID. |
+| Execution | What actually ran? | The verifier captures commands, input fingerprints, observed pending paths and results. The journal preserves attributed decisions and attempts. |
+| Evaluation | Did this run meet the agreed standard? | Compare each criterion with its reviewed checks at that revision. Show current gaps separately when the standard or evidence changes. |
+
+A new agent can resume at any stage. Reading a handoff requires no chat transcript. The verifier records checks it runs. It cannot observe arbitrary actions in other clients or establish authorship from a Git diff.
+
+## Automatic memory
+
+A developer can interrupt a connected session before committing or writing a handoff note. In under a minute a fresh agent should identify the relevant criteria, reported attempts, current edits, unconfirmed decisions and remaining verification. Keep observed activity separate from permissions, confirmed decisions and test evidence.
+
 ## Four questions at handoff
 
 | Question | Evidence to keep |

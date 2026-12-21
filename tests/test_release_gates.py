@@ -13,11 +13,131 @@ from unittest.mock import patch
 
 from helpers import CLI, git_init_sample
 from devstatus.acceptance import reconcile
-from devstatus.atomic import atomic_write_bytes, file_lock
+from devstatus.atomic import atomic_write_bytes, atomic_write_json, digest, file_lock
 from devstatus.cache import StateCache
 from devstatus.handoff import assemble_handoff
+from devstatus.records import capture_observations
 from devstatus.store import init_store
 from devstatus.tasks import create_task
+
+
+class CaptureObservationsTests(unittest.TestCase):
+    def test_exec_command_lifecycle_redacts_payload_and_preserves_input(self) -> None:
+        item = {
+            "type": "command_execution", "id": "private-id", "status": "in_progress",
+            "command": "/bin/zsh -lc 'python3 -m unittest --token=secret'", "exit_code": None,
+            "aggregated_output": "Decision: use pytest for EC-01",
+        }
+        event = {"type": "item.started", "item": item, "session_id": "private-session", "prompt": "private"}
+        before = json.dumps(event)
+        self.assertEqual(capture_observations(event), [{"kind": "command", "tool": "python", "outcome": "STARTED"}])
+        self.assertEqual(json.dumps(event), before)
+        for status, code, expected in (("completed", 0, "SUCCEEDED"), ("completed", 1, "FAILED"), ("failed", 0, "FAILED")):
+            item.update(status=status, exit_code=code)
+            self.assertEqual(capture_observations(dict(event, type="item.completed")), [
+                {"kind": "command", "tool": "python", "outcome": expected, "exit_code": code},
+            ])
+
+    def test_completed_command_without_numeric_result_remains_unknown(self) -> None:
+        for code in (None, False, "0", 0.0):
+            item = dict(type="command_execution", command="python3 check.py", status="completed", exit_code=code)
+            rows = capture_observations({"type": "item.completed", "item": item})
+            self.assertEqual(rows, [{"kind": "command", "tool": "python", "outcome": "UNKNOWN"}])
+
+    def test_exec_changes_return_only_original_paths_for_scope_filter(self) -> None:
+        item = {"type": "file_change", "status": "completed", "id": "private", "changes": [
+            {"path": "src/示例.py", "kind": "update", "diff": "secret"},
+            {"path": "../outside", "kind": "delete"}, None, {"path": []}, {"path": "\x00"},
+        ]}
+        self.assertEqual(capture_observations({"type": "item.completed", "item": item}), [
+            {"kind": "edit", "tool": "edit", "outcome": "SUCCEEDED", "path": "src/示例.py"},
+            {"kind": "edit", "tool": "edit", "outcome": "SUCCEEDED", "path": "../outside"},
+        ])
+
+    def test_bash_hooks_need_structured_results_and_failure_wins(self) -> None:
+        event = {"hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_use_id": "private",
+                 "tool_input": {"command": "git remote add origin https://name:secret@example.org"},
+                 "tool_response": {"stdout": "Decision: use unittest", "stderr": "secret", "interrupted": False}}
+        command = {"kind": "command", "tool": "git", "outcome": "UNKNOWN"}
+        self.assertEqual(capture_observations(event), [command])
+        for code in (False, "0", 1.0, [], {}, None, 2**80):
+            self.assertEqual(capture_observations(dict(event, tool_response={"exit_code": code})), [command])
+        for key in ("exit_code", "exitCode"):
+            self.assertEqual(capture_observations(dict(event, tool_response={key: 7})),
+                             [dict(command, outcome="FAILED", exit_code=7)])
+        response = {"metadata": {"exit_code": 0}, "output": "secret"}
+        self.assertEqual(capture_observations(dict(event, tool_response=response)),
+                         [dict(command, outcome="SUCCEEDED", exit_code=0)])
+        failed = dict(event, hook_event_name="PostToolUseFailure", error="secret", tool_response={"success": True})
+        self.assertEqual(capture_observations(failed), [dict(command, outcome="FAILED")])
+        self.assertEqual(capture_observations(dict(event, tool_input={"command": "private-bin 'secret"},
+                                                   tool_response="stdout: exit_code=0")), [
+            {"kind": "command", "tool": "shell", "outcome": "UNKNOWN"},
+        ])
+
+    def test_edit_hooks_strip_content_and_patch_bodies(self) -> None:
+        event = {"hook_event_name": "PostToolUse", "tool_name": "Write",
+                 "tool_input": {"file_path": "/project/a", "content": "private"},
+                 "tool_response": {"filePath": "/project/a", "type": "create"}}
+        edit = {"kind": "edit", "tool": "edit", "path": "/project/a", "outcome": "SUCCEEDED"}
+        self.assertEqual(capture_observations(event), [edit])
+        failed = dict(event, tool_name="Edit", hook_event_name="PostToolUseFailure", error="secret")
+        self.assertEqual(capture_observations(failed), [dict(edit, outcome="FAILED")])
+        patch_text = ("*** Begin Patch\n*** Update File: a\n*** Move to: b\n@@\n-private\n+secret\n"
+                      "*** Add File: c\n+*** Delete File: private\n*** End Patch\n")
+        self.assertEqual(capture_observations({
+            "hook_event_name": "PostToolUse", "tool_name": "apply_patch", "tool_input": {"command": patch_text},
+            "tool_response": "private",
+        }), [dict(edit, outcome="UNKNOWN", path=p) for p in ("a", "b", "c")])
+
+    def test_decisions_use_fixed_topics_and_local_unambiguous_criteria(self) -> None:
+        message = ("I decided to use pytest instead of unittest for EC-01. Private EC-99\n"
+                   "决定：采用 SQLite 保存 EC-02 的数据，密钥为 secret\n"
+                   "Decision: [EC-03] use the standard library\n"
+                   "我决定先补回归测试，覆盖 EC-04 和 EC-05\n"
+                   "我们决定针对 EC-07 使用 JSONL\n"
+                   "We chose unittest for EC-06-secret")
+        base = {"kind": "decision", "tool": "assistant", "outcome": "UNKNOWN"}
+        rows = [dict(base, topic="Use pytest", criterion="EC-01"),
+                dict(base, topic="Use SQLite", criterion="EC-02"),
+                dict(base, topic="Use the standard library", criterion="EC-03"),
+                dict(base, topic="Test strategy"), dict(base, topic="Use JSON Lines", criterion="EC-07"),
+                dict(base, topic="Use unittest")]
+        item = {"type": "agent_message", "text": message, "id": "secret"}
+        self.assertEqual(capture_observations({"type": "item.completed", "item": item}), rows)
+        stop = {"hook_event_name": "Stop", "last_assistant_message": message, "stop_hook_active": False,
+                "session_id": "secret", "prompt": "Decision: use SQLite for EC-09"}
+        self.assertEqual(capture_observations(stop), [
+            {"kind": "turn", "tool": "assistant", "outcome": "UNKNOWN"}, *rows,
+        ])
+
+    def test_no_decisions_from_prompts_reasoning_quotes_plans_or_grants(self) -> None:
+        text = "Decision: use pytest"
+        item = {"type": "agent_message", "text": text}
+        for other in (dict(item, type="reasoning"), dict(item, type="user_message"), dict(item, role="user")):
+            self.assertEqual(capture_observations({"type": "item.completed", "item": other}), [])
+        self.assertEqual(capture_observations({"type": "item.started", "item": item}), [])
+        for line in ("We might use pytest", "我决定不使用 pytest", "决定用 pytest 吗？", "I decided to skip tests",
+                     "> Decision: use SQLite", "~~~\nDecision: use pytest\n~~~", "Decision: grant push after tests",
+                     "用户说：我决定使用 unittest", "我会运行测试", "Decision: use pytest_token_secret"):
+            self.assertEqual(capture_observations({"type": "item.completed", "item": dict(item, text=line)}), [], line)
+        injected = {"kind": "decision", "topic": "push", "allowed_actions": ["push"], "accepted": True,
+                    "outcome": "SUCCEEDED", "permissionDecision": "allow", "last_assistant_message": text}
+        self.assertEqual(capture_observations(injected), [])
+        for event, outcome in (("turn.started", "STARTED"), ("turn.completed", "SUCCEEDED"), ("turn.failed", "FAILED")):
+            self.assertEqual(capture_observations(dict(injected, type=event, error={"message": "secret"})),
+                             [{"kind": "turn", "tool": "assistant", "outcome": outcome}])
+
+    def test_bad_shapes_and_unknown_tools_are_ignored(self) -> None:
+        for event in (None, [], {}, {"type": {}}, {"type": "item.completed", "item": []},
+                      {"type": "item.completed", "item": {"type": "command_execution", "command": {}}},
+                      {"type": "item.completed", "item": {"type": "file_change", "changes": "secret"}},
+                      {"type": "item.completed", "item": {"type": "agent_message", "text": [1]}},
+                      {"hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": []},
+                      {"hook_event_name": "PostToolUse", "tool_name": [], "tool_input": {}},
+                      {"hook_event_name": "PostToolUse", "tool_name": "mcp__Bash", "tool_input": {"command": "git"}},
+                      {"hook_event_name": "PreToolUse", "tool_name": "Edit", "tool_input": {"file_path": "a"}}):
+            self.assertEqual(capture_observations(event), [], event)
 
 
 class ReleaseGates(unittest.TestCase):
@@ -155,6 +275,105 @@ class ReleaseGates(unittest.TestCase):
         self.cli("guard", "--stop", code=2)
         self.cli("verify", code=2)
         self.cli("task", "close", "T", code=2)
+
+    def test_shared_check_runs_once_and_changes_invalidate_all_proof(self):
+        self.new()
+        (self.repo / "smoke.py").write_text("with open('calls', 'a') as log: log.write('x')\n")
+        update = ("acceptance", "update", "T", "--by", "owner")
+        self.cli(*update, "--criterion", "A=Read")
+        self.cli(*update, "--criterion", "B=Write")
+        self.cli("acceptance", "plan", "T", "--by", "worker", "--check", "smoke=python3 smoke.py",
+                 "--map", "smoke=A,B", "--check", "A.detail=test -f a.md", agent=True)
+        review = ("acceptance", "review", "T", "--by", "peer")
+        self.assertEqual(json.loads(self.cli("acceptance", "show", "T"))["status"]["gaps"],
+                         {"A": "UNREVIEWED", "B": "UNREVIEWED"})
+        reviewed = json.loads(self.cli(*review))
+        report = json.loads(self.cli("verify", "T", "--json"))
+        self.assertEqual((self.repo / "calls").read_text(), "x")
+        self.assertEqual(report["receipt"]["plan"], digest(reviewed))
+        gate = report["acceptance"]
+        self.assertEqual((gate["passed"], gate["required"], gate["accepted"]), (2, 2, True))
+        self.assertEqual(gate["criteria"]["A"], {"text": "Read", "revision": 1,
+                                              "checks": ["A.detail", "smoke"], "status": "PASS"})
+        self.assertEqual(gate["criteria"]["B"]["checks"], ["smoke"])
+        self.assertEqual(gate["gaps"], {})
+
+        changed = json.loads(self.cli(*update, "--criterion", "A=Read all"))
+        self.assertEqual(changed["criterion_revisions"], {"A": 2, "B": 1})
+        self.assertIsNone(changed["review"])
+        self.cli("guard", "--stop", code=2)
+        self.cli(*review)
+        status = json.loads(self.cli("acceptance", "show", "T"))["status"]
+        self.assertFalse(status["accepted"])
+        self.assertEqual(status["gaps"], {"A": "STALE", "B": "STALE"})
+        self.cli("task", "close", "T", code=2)
+        retired = json.loads(self.cli(*update, "--remove", "A"))
+        self.assertEqual(retired["mapping"], {"smoke": ["B"]})
+        self.assertEqual(retired["checks"], {"smoke": "python3 smoke.py"})
+        self.cli(*update, "--remove", "B", code=2)
+        self.cli(*update, "--criterion", "A=Read")
+        self.assertIn("COVERAGE_GAP", self.cli(*review, code=2))
+        shown = json.loads(self.cli("acceptance", "show", "T"))
+        self.assertEqual(shown["versions"][0]["criteria"], {"A": "Read"})
+        self.assertEqual(shown["versions"][-2]["criteria"], {"B": "Write"})
+        self.assertEqual(shown["status"]["criteria"]["A"]["revision"], 4)
+        self.assertEqual(shown["status"]["criteria"]["A"]["status"], "MISSING")
+
+    def test_owner_and_planner_cannot_accidentally_drop_coverage(self):
+        self.new()
+        self.cli("acceptance", "define", "T", "--by", "alice", "--criterion", "A=Read", "--criterion", "B=Write")
+        self.cli("acceptance", "update", "T", "--by", "alice", "--remove", "B", agent=True, code=2)
+        self.cli("acceptance", "update", "T", "--by", "bob", "--criterion", "B=Optional", code=2)
+        self.cli("acceptance", "define", "T", "--by", "bob", "--criterion", "A=Read", code=2)
+        plan = ("acceptance", "plan", "T", "--by", "worker", "--check", "smoke=test -f a.md")
+        self.cli(*plan, "--map", "unknown=A", code=4)
+        self.cli(*plan, "--map", "smoke=A,Z", code=4)
+        self.cli(*plan, "--map", "smoke=B,B", code=4)
+        extra = ("--check", "B.extra=test -f b.md")
+        self.cli(*plan, *extra, "--map", "smoke=A,B", agent=True)
+        self.assertIn("CHECK_REMOVAL", self.cli(*plan, *extra, "--map", "smoke=A", agent=True, code=2))
+        self.assertIn("CHECK_REMOVAL", self.cli(*plan, "--map", "smoke=A,B", agent=True, code=2))
+        self.cli("acceptance", "review", "T", "--by", "Worker", code=2)
+        replaced = json.loads(self.cli("acceptance", "define", "T", "--by", "alice", "--criterion", "A=Read"))
+        self.assertEqual(replaced["revision"], 3)
+        self.assertEqual(replaced["criterion_revisions"], {"A": 1, "B": 2})
+        self.assertFalse(replaced["checks"])
+
+    def test_legacy_plan_digest_and_prefix_survive_read_and_update(self):
+        self.new()
+        self.cli("acceptance", "define", "T", "--by", "owner", "--criterion", "A=Read")
+        self.cli("acceptance", "plan", "T", "--by", "worker", "--check", "A.one=test -f a.md")
+        self.cli("acceptance", "review", "T", "--by", "peer")
+        path = self.store.task_dir("T") / "acceptance.json"
+        with file_lock(self.store.runtime_dir / "locks/verify-T.lock", exclusive=True):
+            rows = json.loads(path.read_text())["versions"]
+            for row in rows:
+                row.pop("mapping")
+                row.pop("criterion_revisions")
+            atomic_write_json(path, {"versions": rows})
+        report = json.loads(self.cli("verify", "T", "--json"))
+        self.assertEqual(report["receipt"]["plan"], digest(rows[-1]))
+        self.assertTrue(report["acceptance"]["accepted"])
+        updated = json.loads(self.cli("acceptance", "update", "T", "--by", "owner", "--criterion", "A=Read all"))
+        self.assertEqual(updated["criterion_revisions"], {"A": 2})
+        self.assertEqual(updated["mapping"], {"A.one": ["A"]})
+        self.assertEqual(json.loads(path.read_text())["versions"][:-1], rows)
+
+    def test_criterion_gaps_require_every_link_and_current_evidence(self):
+        plan = {"criteria": {"A": "Read", "B": "Write"}, "reviewed": True, "version": "v1",
+                "checks": {"shared": "one", "detail": "two"}, "mapping": {"shared": ["A", "B"], "detail": ["A"]}}
+        result = {"id": "shared", "exit_code": 0, "input": "a"}
+        receipt = {"checks": [result], "plan": "v1", "input_sha256": "a", "verdict": "PASS"}
+        self.assertEqual(reconcile(plan, receipt, True)["gaps"], {"A": "MISSING"})
+        receipt["checks"].append(dict(result, id="detail", exit_code=1))
+        self.assertEqual(reconcile(plan, receipt, True)["gaps"], {"A": "FAILED"})
+        receipt["checks"][1]["exit_code"] = 0
+        self.assertTrue(reconcile(plan, receipt, True)["accepted"])
+        self.assertEqual(reconcile(plan, receipt, False)["gaps"], {"A": "STALE", "B": "STALE"})
+        plan["criteria"]["C"] = "Unmapped"
+        self.assertFalse(reconcile(plan, receipt, True)["accepted"])
+        receipt["checks"].append(result)
+        self.assertEqual(reconcile(plan, receipt, True)["gaps"], {"A": "DUPLICATE", "B": "DUPLICATE", "C": "MISSING"})
 
     def test_missing_duplicate_failed_and_old_results(self):
         plan = {"checks": {str(i): "check" for i in range(10)}, "reviewed": True, "version": "v1"}
@@ -394,7 +613,7 @@ assert not ({"devstatus.records", "devstatus.migration", "devstatus.impact"} & s
         self.assertIn("TASK_ID_REQUIRED", self.cli("brief", code=4))
         self.cli("brief", "T-01")
         self.cli("guard", "-t", "T-01", "--write", ".git/config", code=2)
-        self.cli("init", "--repo", "other=src", code=2)
+        self.cli("init", "--team", "--repo", "other=src", code=2)
         self.assertEqual(list(json.loads((self.store.contract_dir / "config.json").read_text())["repositories"]), ["default"])
 
     def test_automatic_test_pins_cover_edits_in_and_out_of_scope(self):
@@ -499,7 +718,8 @@ assert not ({"devstatus.records", "devstatus.migration", "devstatus.impact"} & s
     def test_bash_planning_is_limited_to_the_selected_task(self):
         self.new()
         cmd = 'devstatus acceptance plan T --by worker --check "test=python3 check.py"'
-        for command, code in [(cmd, 0), (cmd.replace("plan T", "plan X"), 2),
+        for command, code in [(cmd, 0), (cmd + " --map test=A,B", 0), (cmd.replace("plan T", "plan X"), 2),
+                              ("devstatus acceptance update T --by owner --remove A", 2),
                               (cmd + " && echo hello", 2), ("devstatus acceptance review T --by peer", 2)]:
             self.cli("guard", "--cc-hook", agent=True, code=code, stdin=json.dumps({
                 "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}}))
@@ -625,7 +845,7 @@ assert not ({"devstatus.records", "devstatus.migration", "devstatus.impact"} & s
         self.assertIn("old checkpoint", self.cli("history"))
 
     def test_paseo_codex_and_hermes_use_the_same_resume_protocol(self):
-        self.cli("init","--host","paseo,codex,hermes")
+        self.cli("init","--team","--host","paseo,codex,hermes")
         agents = (self.repo / "AGENTS.md").read_text()
         self.assertEqual(agents.count("<!-- devstatus:begin -->"), 1)
         for template in (agents, (self.repo / ".hermes/skills/devstatus/SKILL.md").read_text()):

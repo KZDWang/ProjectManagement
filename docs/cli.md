@@ -7,7 +7,7 @@ All subcommands accept `-C <dir>` / `--cwd <dir>` before the subcommand and `--j
 
 ## Everyday handoff
 
-In a single Git repository, `devstatus init --preview [--json]` reports project, test runner and client hints without writing config or running scripts. Plain `init` prompts for an optional integration on first use in a terminal.
+In a single Git repository, `devstatus init --preview [--json]` reports project, test runner and client hints without writing config or running scripts. Plain `init` creates external personal state for a new single repository. Shared contracts take precedence. Project integrations and multi-repository setup require `--team`.
 
 Use `devstatus propose GOAL FILE... [--id ID] [--verify-cmd CMD] [--json]` for an owner-reviewed task. Suggestions support conventional Python test names, Node package test scripts and Go modules. The command reads exact paths and returns a proposal only. `owner_command` is empty when the write targets or a single check cannot be established. Review any command before execution. Use `task new` directly for custom scopes or portfolios.
 
@@ -17,12 +17,14 @@ When a pinned check fails, is stale or has yet to run, the brief pairs the curre
 
 ## Release checks
 
+Personal mode disables Git recovery snapshots, `diff`, `rewind`, `impact`, `ci` and `verify --base`.
+
 See the [authorization, coverage and change audit walkthrough](release-checks.md), [versioned records](legacy-interfaces.md) and [protected migration](migration.md). Owner operations include initialization, task registration, changing the base command, defining criteria, reviewing coverage, changing impact policy and recording materials or deployments.
 
 ## Owner-Only Operations
 
 Inside an agent session (`DEVSTATUS_AGENT=1`, or Claude Code's `CLAUDECODE=1`) these are refused with exit `2`
-(`HUMAN_ONLY_OPERATION`): `task resume`, `task reopen`, `task close --force`, `task claim/release --force`,
+(`HUMAN_ONLY_OPERATION`): `capture --paseo`, `capture --clear`, `task resume`, `task reopen`, `task close --force`, `task claim/release --force`,
 `spec adopt`, `task close` while the task is `PAUSED`, and `log --limit` / `--kind WITHDRAW|REVOKE`. `rewind --yes` obeys the same pause, claim, and limit checks as an edit. Events logged from agent sessions are always
 recorded with origin `AGENT`, whatever `--actor` says. Agents need only `brief`, `log --failed/--next`, and `verify`.
 
@@ -35,8 +37,12 @@ With `--json`, a failing command prints one error document: `{"ok": false, "erro
 
 | Command | Purpose |
 | --- | --- |
-| `devstatus init [--project NAME] [--repo ID=PATH ...] [--host cc,codex,paseo,hermes\|all]` | Initialize `.devstatus/` and optionally install host hooks/skills. |
-| `devstatus task new <ID> <TITLE> [--scope GLOB ...] [--verify-input GLOB ...] [--depends-on ID ...] [--require-spec PURPOSE ...] [--verify-cmd CMD] [--claim]` | Create a task contract in `.devstatus/tasks/<ID>/task.json`. |
+| `devstatus init [--project NAME]` | Set up private records outside the repository, or use an existing team configuration. |
+| `devstatus init --team [--repo ID=PATH ...] [--host NAME]` | Explicitly create repository contracts and optionally install a host integration. |
+| `devstatus connect [TASK_ID] [--host codex / cc]` | Preview local [startup and activity hooks](agent-integration.md#automatic-handoff-for-one-task) for one task. Prints JSON and installs nothing. |
+| `devstatus capture TASK_ID [--hook / --paseo AGENT_ID / --show / --clear]` | Read a live Codex JSON stream or one hook, follow [one Paseo conversation](agent-integration.md#follow-a-paseo-conversation) as owner, inspect observations or clear them as owner. |
+| `devstatus resume [TASK_ID] [--json]` | Produce a read-only prompt with the task brief for an authorized agent. Check worktree, branch, task ID, allowed actions, blockers and can_continue. No task returns a policy block. |
+| `devstatus task new <ID> <TITLE> [--scope GLOB ...] [--verify-input GLOB ...] [--depends-on ID ...] [--require-spec PURPOSE ...] [--verify-cmd CMD] [--claim]` | Create a task in the active store. |
 | `devstatus task new ID TITLE --scope-from BASE` | Owner shortcut for a reviewed committed diff in a single repository. Inspect the changed paths first. |
 | `devstatus task list` | List all tasks, verification states, and active worktree claims. |
 | `devstatus task show [TASK_ID]` | Display current task status (human capsule or `--json` packet). |
@@ -61,7 +67,7 @@ With `--json`, a failing command prints one error document: `{"ok": false, "erro
 | `devstatus diff [TASK_ID] [--stat]` | Show in-scope changes made since the last saved passing snapshot. |
 | `devstatus rewind [TASK_ID] [--yes]` | Restore in-scope files to the last saved passing snapshot (dry run without `--yes`; backs up the current state first). |
 | `devstatus ci [--base REF] [TASK_ID ...] [--no-run] [--all] [--allow-unpinned]` | Audit registration and document requirements, replay receipts and run mandatory and affected feature checks. |
-| `devstatus acceptance define/plan/review/show TASK_ID` | Version acceptance criteria, map checks and inspect independent coverage review. |
+| `devstatus acceptance define/update/plan/review/show TASK_ID` | Use `update --criterion ID=TEXT` or `update --remove ID` for a single item. Share a planned check with `--map CHECK=A,B`. `show` lists current gaps, versions and historical evaluations. |
 | `devstatus impact register TASK_ID --base REF` | Bind committed edits within an authorized task to the PR base. Commit the resulting task record before CI. |
 | `devstatus impact show/watch/document/exempt/baseline` | Audit an explicit diff or record an owner-approved rule. |
 | `devstatus material add/adopt/withdraw/rollback/read/show NAME` | Manage versioned UTF-8 task materials. Read prints the archived bytes. |

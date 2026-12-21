@@ -327,7 +327,7 @@ def check_shell_action(store: ProjectStore, task_id: Optional[str], command: str
     words = _tokenize(command)
     if words and words[0] in {"devstatus", "./devstatus"} and len(words) > 1 and task_id:
         if not any(c in command for c in "$`<>\n;&|()") and "-C" not in words and "--cwd" not in words:
-            if words[1] in {"brief", "status", "handoff", "history", "diff", "verify"}:
+            if words[1] in {"brief", "status", "resume", "handoff", "history", "diff", "verify"}:
                 if words[2:] in ([], [task_id], ["-t", task_id]):
                     return result
             if words[1:3] == ["guard", "--write"] and len(words) == 4 and not words[3].startswith("-"):
@@ -336,12 +336,12 @@ def check_shell_action(store: ProjectStore, task_id: Optional[str], command: str
                 return result
             if words[1:3] == ["verify", "--base"] and len(words) == 5 and words[4] == task_id and not words[3].startswith("-"):
                 return result
-            if words[1:] == ["acceptance", "show", task_id]:
+            if words[1:] in (["acceptance", "show", task_id], ["capture", task_id, "--show"]):
                 return result
             if words[1:4] == ["acceptance", "plan", task_id]:
                 options = words[4:]
                 if (len(options) % 2 == 0 and "--check" in options[::2] and "--by" in options[::2]
-                        and set(options[::2]) <= {"--by", "--check", "--test-file"}):
+                        and set(options[::2]) <= {"--by", "--check", "--map", "--test-file"}):
                     return result
             if words[1] == "log" and not any(t.startswith(("--task", "-t")) for t in words[2:]):
                 return result

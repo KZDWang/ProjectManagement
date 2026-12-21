@@ -1,5 +1,13 @@
 # Architecture
 
+## Personal storage
+
+The CLI defaults to a private store on new single repositories. Records and runtime data live below a user-owned directory outside Git. Identity combines the canonical Git common directory, checkout and Git directory identities with the branch (or detached commit). Tasks, notes, claims, pauses and receipts are local to that binding. Separate personal stores do not coordinate edits. Use team mode for shared controls. The same handoff reducer checks input fingerprints, task limits and specification integrity in both modes.
+
+A repository contract always takes precedence over personal state. Team initialization imports no personal data. A private receipt records its binding and cannot prove a team check.
+
+## Team storage
+
 DevStatus separates **Git-committed team contracts** from **worktree-shared local runtime state**, assembling proof-carrying handoffs on demand.
 
 ```text

@@ -78,7 +78,7 @@ class MigrationRehearsal(unittest.TestCase):
 
     def test_candidate_cannot_inherit_a_parent_workspace(self):
         plan = self.migrate("plan")
-        self.call(self.root, "init", "--repo", "candidate=candidate")
+        self.call(self.root, "init", "--team", "--repo", "candidate=candidate")
         before = (self.target / ".git/config").read_bytes()
         self.migrate("plan", code=2)
         self.migrate("stage", "--approve", plan["approval"], code=2)

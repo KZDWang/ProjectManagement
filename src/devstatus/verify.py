@@ -9,7 +9,7 @@ import subprocess
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
-from .acceptance import coverage, reconcile
+from .acceptance import coverage, history, reconcile
 from .atomic import digest, atomic_write_bytes, atomic_write_json, file_lock, load_json_file, now_utc_iso, sha256_bytes
 from .policy import running_in_agent_session
 from .errors import BlockedError, DevStatusError, ValidationError
@@ -101,7 +101,7 @@ def _execute(
             stderr=subprocess.PIPE,
             stdin=subprocess.DEVNULL,
             start_new_session=True,
-            env=dict(os.environ, DEVSTATUS_TASK=task.id),
+            env=dict(os.environ, DEVSTATUS_TASK=task.id, **({"PYTHONDONTWRITEBYTECODE": "1"} if store.personal else {})),
         )
         try:
             out_b, err_b = proc.communicate(timeout=timeout_seconds)
@@ -151,7 +151,11 @@ def _execute_plan(
 ) -> Dict[str, Any]:
     plan = coverage(store, task, specs)
     materials = material_pins(store, task.id)
+    # These are observations at start, not attribution of pre-existing edits to a caller.
+    pending = changed_paths_in_scope(store, task, limit=41, include_last_commit=False)
     run = _execute(store, task, cmd_list, use_shell, timeout)
+    run["observed"] = {"agent_session": running_in_agent_session(), "pending_paths": pending[:40],
+                       "truncated": len(pending) > 40}
     run["materials"] = materials
     run["plan"] = plan["version"]
     run["checks"] = []
@@ -233,6 +237,7 @@ def run_verification(
         receipt: Dict[str, Any] = {
             "schema": RECEIPT_SCHEMA,
             "plan": run["plan"],
+            "observed": run["observed"],
             "materials": run["materials"],
             "checks": run["checks"],
             "task_id": task_id,
@@ -257,6 +262,9 @@ def run_verification(
             "failure_tail": _tail_lines(combined_out) if verdict != "PASS" else None,
             "last_green": last_green,
         }
+        if store.personal:
+            receipt.update(mode="personal", binding=store.config["binding"], last_green=None, snapshot_policy="disabled")
+            green_error = None
         final_specs = inspect_specs(store, task_id, required_purposes=list(task.required_specs))
         if spec_view["issues"] or final_specs["issues"] or final_specs["pins"] != spec_view["pins"]:
             receipt["spec_invalid"] = True
@@ -264,9 +272,17 @@ def run_verification(
         failed_checks = [key for key, value in assessment.acceptance["items"].items() if value == "FAILED"]
         outcome = "PASS" if assessment.status == "VALID_PASS" else ("FAIL" if verdict == "FAIL" or failed_checks else "BLOCKED")
         receipt["verification_outcome"] = outcome
+        # Preserve the evaluation made against this exact plan. Never use this summary
+        # to judge current validity: _assess always reconciles the underlying evidence.
+        if run["plan"]:
+            receipt["evaluation"] = {
+                "acceptance": assessment.acceptance["acceptance"],
+                "criteria": {key: {"revision": item["revision"], "status": item["status"]}
+                             for key, item in assessment.acceptance.get("criteria", {}).items()},
+            }
         if failed_checks:
             receipt["failure_tail"] = _tail_lines("Failed required checks: " + ", ".join(failed_checks) + "\n" + combined_out)
-        if assessment.status == "VALID_PASS":
+        if assessment.status == "VALID_PASS" and not store.personal:
             fresh_green, green_error = _pin_last_green(store, task, receipt)
             receipt["last_green"] = fresh_green or last_green
         if green_error:
@@ -297,6 +313,48 @@ def run_verification(
 
         current = capture_workspace(store, scope_rules=task.scope or None, required_repos=task.repositories)
         return evaluate_receipt(store, task, current, inspect_specs(store, task_id, required_purposes=list(task.required_specs)))
+
+
+def acceptance_report(store: ProjectStore, task: TaskRecord) -> Dict[str, Any]:
+    """Show current applicability separately from the as-recorded results of earlier runs."""
+    snapshot = capture_workspace(store, scope_rules=task.scope or None, required_repos=task.repositories)
+    specs = inspect_specs(store, task.id, required_purposes=list(task.required_specs))
+    current = evaluate_receipt(store, task, snapshot, specs)
+    versions = history(store, task)
+    return {"versions": versions, "status": current.acceptance, "applicability": current.applicability,
+            "reasons": current.stale_reasons, "evaluations": _evaluation_history(store, task, versions)}
+
+
+def _evaluation_history(
+    store: ProjectStore, task: TaskRecord, versions: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Read only on explicit inspection. Historical claims cannot grant permission or satisfy a gate."""
+    plans = {digest(row): row.get("revision") for row in versions}
+    archive = store.task_dir(task.id) / "runs"
+    current = store.receipt_file(task.id)
+    reports: List[Dict[str, Any]] = []
+    if archive.resolve() != archive:
+        raise BlockedError("UNSAFE_ARCHIVE", "Run history cannot follow a symbolic link.")
+    seen = set()
+    for path in [current, *sorted(archive.glob("*.json"))]:
+        if path.is_symlink():
+            raise BlockedError("UNSAFE_ARCHIVE", "Run receipts cannot follow symbolic links.")
+        if not path.is_file():
+            continue
+        row, _ = load_json_file(path)
+        identifier = digest(row)
+        if (path != current and identifier != path.stem) or row.get("task_id") != task.id:
+            raise ValidationError("BAD_RUN", "Saved run does not match its archive ID or task.")
+        if identifier in seen:
+            continue
+        seen.add(identifier)
+        version = plans.get(str(row.get("plan")))
+        report = {k: row.get(k) for k in ("tested_at", "command", "exit_code", "input_sha256", "plan",
+                                         "observed", "checks", "verification_outcome", "log_sha256")}
+        report.update(receipt_id=identifier, plan_revision=version,
+                      recorded_evaluation=row.get("evaluation") if version is not None else None)
+        reports.append(report)
+    return sorted(reports, key=lambda r: str(r["tested_at"]), reverse=True)
 
 
 def _replay_command(task: TaskRecord, receipt: Dict[str, Any]) -> Tuple[List[str], bool]:
@@ -423,7 +481,11 @@ def _assess(
     changed_files = diff_against_manifest(current_files, receipt.get("files", {}))
     rec_cmd = receipt.get("command")
 
-    if receipt.get("unstable") or receipt.get("input_sha256") != receipt.get("end_input_sha256"):
+    if (receipt.get("mode", "team") != store.mode or
+            (store.personal and receipt.get("binding") != store.config["binding"])):
+        applicability = "INVALID"
+        stale_reasons.append("Receipt belongs to a different storage mode or checkout.")
+    elif receipt.get("unstable") or receipt.get("input_sha256") != receipt.get("end_input_sha256"):
         applicability = "UNSTABLE"
         stale_reasons.append("Files mutated while verification command was running.")
     elif rec_task.verify_cmd and not commands_equivalent(rec_cmd, rec_task.verify_cmd):
@@ -473,7 +535,10 @@ def _assess(
     plan = coverage(store, rec_task, spec_view)
     acceptance = reconcile(plan, receipt, applicability == "MATCH")
     if (plan["required"] or receipt.get("plan")) and not acceptance["accepted"]:
-        stale_reasons.append("Coverage review or required checks are incomplete: " + str(acceptance["items"]))
+        if receipt.get("plan") != plan["version"]:
+            stale_reasons.append(f"Acceptance plan changed. Check the previous run with devstatus acceptance show {rec_task.id}.")
+        else:
+            stale_reasons.append("Coverage review or required checks are incomplete.")
         if applicability == "MATCH":
             applicability = "COVERAGE_REQUIRED"
     verdict = str(receipt.get("verdict", "UNKNOWN"))

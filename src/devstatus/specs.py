@@ -307,7 +307,8 @@ def record_spec_decision(
         if until is not None and parse_timestamp(until) <= parse_timestamp(eff):
             raise ValidationError("INVALID_INTERVAL", "Spec 'until' timestamp must be after 'effective_at'.")
 
-        if copy_into_task:
+        # A private task pins the project source directly. An edit must invalidate the pin.
+        if copy_into_task and not store.personal:
             # Preserve the original default layout. Separate other purposes and
             # versions, including on case-insensitive macOS filesystems.
             folder = store.specs_dir(task_id)

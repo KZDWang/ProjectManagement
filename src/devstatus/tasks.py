@@ -5,9 +5,10 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from .acceptance import needs_plan
+from .acceptance import history, needs_plan
 from .atomic import (
     atomic_write_json,
+    digest,
     file_lock,
     has_bidi_override,
     load_json_file,
@@ -15,14 +16,14 @@ from .atomic import (
     validate_id,
     visible_text,
 )
-from .errors import BlockedError, ValidationError
+from .errors import BlockedError, DevStatusError, ValidationError
 from .models import CLAIMS_SCHEMA, CONTROL_STATES, TaskControl, TaskRecord, WorktreeClaim
-from .evidence import material_pins
+from .evidence import activity_excerpt, material_pins, read_activity, sensitive_activity_path
 from .policy import require_human, running_in_agent_session
 from .specs import inspect_specs
 from .store import ProjectStore, resolve_effective_control, write_shared_control
 from .verify import evaluate_receipt
-from .workspace import capture_workspace, normalize_scope_pattern, selected_repos
+from .workspace import capture_workspace, changed_paths_in_scope, normalize_scope_pattern, selected_repos
 
 
 def _task_lock(store: ProjectStore, task_id: str) -> Path:
@@ -420,3 +421,20 @@ def list_tasks(store: ProjectStore) -> List[Dict[str, Any]]:
             }
         )
     return rows
+
+
+def task_activity(store: ProjectStore, task: TaskRecord, receipt: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Use live paths on resume, even when the session disconnected before the next commit."""
+    try:
+        rows = read_activity(store, task)
+        paths = changed_paths_in_scope(store, task, limit=40, include_last_commit=False)
+        pending = [p for p in paths if not sensitive_activity_path(Path(p.split(":", 1)[-1]))]
+        if not rows and not pending:
+            return {}
+        versions = history(store, task) if rows else []
+        plan = digest(versions[-1]) if versions else None
+        events = activity_excerpt(rows, plan, digest(receipt) if receipt else None)
+        return {"events": events, "pending_paths": pending[:3], "more_pending": len(pending) > 3,
+                "retained": len(rows), "authority": "NONE"}
+    except (DevStatusError, OSError, ValueError, RecursionError):
+        return {"unavailable": True}

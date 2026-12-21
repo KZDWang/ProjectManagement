@@ -1,13 +1,15 @@
-"""Dual-layer storage layout: Git-clean contracts in .devstatus/ + worktree-shared runtime in <git-common-dir>/devstatus/."""
+"""Shared repository contracts and private, checkout-bound handoff storage."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import re
 import secrets
 from typing import Any, Dict, List, Optional, Tuple
 
-from .atomic import atomic_write_bytes, atomic_write_json, file_lock, load_json_file, parse_timestamp, validate_id
+from .atomic import digest, atomic_write_bytes, atomic_write_json, file_lock, load_json_file, parse_timestamp, validate_id
 from .errors import BlockedError, ValidationError
 from .policy import permitted, require_access
 from .git_ops import GitInfo, discover_git_info
@@ -20,11 +22,20 @@ _BRANCH_TASK_RE = re.compile(r"(?:^|/)(?P<id>[A-Za-z]{1,12}-\d+|[Tt]\d+)(?:[-_/]
 @dataclass(frozen=True)
 class ProjectStore:
     workspace_root: Path
-    contract_dir: Path       # <workspace_root>/.devstatus (Git-committed contracts)
-    runtime_dir: Path        # <git-common-dir>/devstatus (worktree-shared local runtime) or .devstatus/local
+    contract_dir: Path       # private records or team .devstatus contracts
+    runtime_dir: Path        # private runtime or shared local team runtime
     git_info: Optional[GitInfo]
     config: Dict[str, Any]
     read_only: bool = False
+    personal: bool = False
+
+    @property
+    def mode(self) -> str:
+        return "personal" if self.personal else "team"
+
+    def require_team(self, operation: str) -> None:
+        if self.personal:
+            raise BlockedError("TEAM_ONLY", f"{operation} requires shared repository state. Personal records stay local.")
 
     @property
     def project_name(self) -> str:
@@ -218,7 +229,10 @@ def find_contract_root(start_dir: Path) -> Optional[Path]:
     for candidate in (cur, *cur.parents):
         if not permitted(candidate):
             break
-        if (candidate / ".devstatus" / "config.json").is_file():
+        marker = candidate / ".devstatus"
+        if marker.is_symlink() or (marker / "config.json").is_symlink():
+            raise BlockedError("UNSAFE_TEAM_LINK", "Project configuration must not be a symbolic link.")
+        if (marker / "config.json").is_file():
             return candidate
     return None
 
@@ -260,6 +274,18 @@ def _validate_config(cfg: Dict[str, Any], workspace_root: Path) -> Dict[str, Any
     return cfg
 
 
+def _applicable_contract(start_dir: Path, info: Optional[GitInfo]) -> Optional[Path]:
+    """An independent nested checkout only belongs to a portfolio that registered it."""
+    root = find_contract_root(start_dir)
+    if root is not None and info is not None and root in info.toplevel.parents:
+        require_access(root / ".devstatus", tree=True)
+        cfg, _ = load_json_file(root / ".devstatus" / "config.json")
+        _validate_config(cfg, root)
+        if not any((root / entry["root"]).resolve() == info.toplevel for entry in cfg["repositories"].values()):
+            return None
+    return root
+
+
 def _resolve_runtime_dir(workspace_root: Path, git_info: Optional[GitInfo]) -> Path:
     # Share <git-common-dir>/devstatus whenever workspace_root lives inside a Git repository/worktree
     if git_info is not None:
@@ -269,6 +295,92 @@ def _resolve_runtime_dir(workspace_root: Path, git_info: Optional[GitInfo]) -> P
             rel_sub = workspace_root.relative_to(git_info.toplevel).as_posix().replace("/", "__")
             return git_info.common_dir / "devstatus" / "subprojects" / rel_sub
     return workspace_root / ".devstatus" / "local"
+
+
+def _identity(directory: Path) -> List[Any]:
+    st = directory.stat()
+    return [str(directory), st.st_dev, st.st_ino, getattr(st, "st_birthtime", None)]
+
+
+def _private_dirs(info: GitInfo) -> Tuple[Path, Path]:
+    """Keep personal data out of worktrees, Git admin directories and other clones."""
+    home = Path(os.environ.get("DEVSTATUS_HOME", str(Path.home() / ".local/state/devstatus"))).expanduser()
+    if not home.is_absolute() or ".." in home.parts or home.is_symlink():
+        raise ValidationError("INVALID_STATE_HOME", "Use an absolute, dedicated DevStatus directory outside Git.")
+    home = home.resolve()
+    for folder in (home, *home.parents):
+        if folder in (info.toplevel, info.git_dir, info.common_dir) or (folder / ".git").exists():
+            raise BlockedError("STATE_IN_REPOSITORY", "Choose a private state directory outside Git repositories.")
+    project = digest(["personal/1", _identity(info.common_dir)])
+    ref = ["branch", info.branch] if info.branch else ["detached", info.head_sha or "unborn"]
+    checkout = digest([_identity(info.toplevel), _identity(info.git_dir), ref])
+    base = home / "projects" / project
+    return home, base / checkout
+
+
+def _reject_links(root: Path) -> None:
+    """A private record or runtime subdirectory must never redirect a write into the project."""
+    def failed(error: OSError) -> None:
+        raise BlockedError("PRIVATE_STATE_UNAVAILABLE", "Cannot inspect private storage.") from error
+
+    for directory, subdirs, files in os.walk(root, onerror=failed):
+        if any((Path(directory) / name).is_symlink() for name in subdirs + files):
+            raise BlockedError("UNSAFE_STATE_LINK", "Personal state must not contain symbolic links.")
+
+
+def _personal_store(info: GitInfo, *, create: bool = False, project_name: Optional[str] = None,
+                    read_only: bool = False) -> Optional[Tuple[ProjectStore, bool]]:
+    marker = info.toplevel / ".devstatus"
+    if marker.exists() or marker.is_symlink():
+        raise BlockedError("INCOMPLETE_TEAM_CONFIG", "Review existing .devstatus contents before choosing storage.")
+    home, base = _private_dirs(info)
+    if base.resolve() != base or base.is_symlink():
+        raise BlockedError("UNSAFE_STATE_LINK", "Personal storage cannot follow project links.")
+    if not create and not base.exists():
+        return None
+    if create:
+        home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not home.is_dir() or home.stat().st_uid != os.getuid() or home.stat().st_mode & 0o077:
+        raise BlockedError("INSECURE_STATE_HOME", "Use a private DevStatus directory owned by you with mode 0700.")
+    if base.exists():
+        _reject_links(base)
+    contract = base / "contracts"
+    runtime = base / "runtime"
+    config = contract / "config.json"
+    created = False
+    if create:
+        with file_lock(runtime / "init.lock", exclusive=True):
+            if not config.exists():
+                name = re.sub(r"[^A-Za-z0-9_.-]+", "-", info.toplevel.name).strip("-") or "project"
+                if not name[0].isalnum():
+                    name = "p-" + name
+                cfg = _default_config(project_name or name, None)
+                cfg.update(mode="personal", binding=base.name)
+                _validate_config(cfg, info.toplevel)
+                atomic_write_json(config, cfg, mode=0o600)
+                created = True
+    if not config.is_file():
+        raise BlockedError("PRIVATE_STATE_UNAVAILABLE", "Private configuration is missing. Review the local data.")
+    cfg, _ = load_json_file(config)
+    if (cfg.get("mode") != "personal" or cfg.get("binding") != base.name
+            or cfg.get("repositories") != {"default": {"root": "."}}):
+        raise BlockedError("PRIVATE_STATE_MISMATCH", "Personal state does not match this checkout.")
+    _validate_config(cfg, info.toplevel)
+    return ProjectStore(info.toplevel, contract, runtime, info, cfg, read_only, personal=True), created
+
+
+def init_personal(start_dir: Path, project_name: Optional[str] = None) -> Tuple[ProjectStore, bool]:
+    """Default for the CLI. Existing shared contracts take precedence without being rewritten."""
+    require_access(start_dir)
+    info = discover_git_info(start_dir)
+    if _applicable_contract(start_dir, info) is not None:
+        return open_store(start_dir, read_only=True), False
+    if info is None:
+        raise ValidationError("NOT_A_GIT_REPO", "Run inside a Git repository, or use init --team --repo ID=PATH.")
+    require_access(info.toplevel, tree=True)
+    result = _personal_store(info, create=True, project_name=project_name)
+    assert result is not None
+    return result
 
 
 def init_store(
@@ -283,7 +395,7 @@ def init_store(
     git_info = discover_git_info(start_dir)
     if git_info:
         require_access(git_info.toplevel, tree=True)
-    existing_root = find_contract_root(start_dir)
+    existing_root = _applicable_contract(start_dir, git_info)
     if standalone and existing_root is not None:
         raise BlockedError("WORKSPACE_EXISTS", "A standalone checkout cannot inherit an existing workspace.")
     if existing_root is not None:
@@ -343,7 +455,7 @@ def open_store(start_dir: Path, *, auto_discover_single_repo: bool = False, read
     git_info = discover_git_info(start_dir)
     if git_info:
         require_access(git_info.toplevel, tree=True)
-    contract_root = find_contract_root(start_dir)
+    contract_root = _applicable_contract(start_dir, git_info)
 
     if contract_root is not None:
         workspace_root = contract_root
@@ -352,6 +464,11 @@ def open_store(start_dir: Path, *, auto_discover_single_repo: bool = False, read
         require_access(workspace_root / ".devstatus", tree=True)
         cfg, _ = load_json_file(workspace_root / ".devstatus" / "config.json")
         _validate_config(cfg, workspace_root)
+    elif git_info is not None and not auto_discover_single_repo:
+        local = _personal_store(git_info, read_only=read_only)
+        if local is None:
+            raise ValidationError("NOT_INITIALIZED", "No handoff for this checkout and branch. Ask the owner to run devstatus init.")
+        return local[0]
     elif auto_discover_single_repo and git_info is not None:
         workspace_root = git_info.toplevel
         raw_name = re.sub(r"[^A-Za-z0-9_.-]+", "-", workspace_root.name).strip("-") or "project"
