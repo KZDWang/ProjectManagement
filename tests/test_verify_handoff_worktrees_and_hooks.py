@@ -146,6 +146,11 @@ class VerifyHandoffWorktreeAndHooksTests(unittest.TestCase):
             check_write_guard(wt2_store, "T-01", "src/export/csv_out.py")
         self.assertEqual(w_err.exception.code, "CLAIMED_BY_OTHER_WORKTREE")
 
+        with self.assertRaises(BlockedError) as close_err:
+            set_task_control(wt2_store, "T-01", "CLOSED", reason="done")
+        self.assertEqual(close_err.exception.code, "CLAIMED_BY_OTHER_WORKTREE")
+        self.assertEqual(assemble_handoff(self.store, "T-01")["claim"]["owner"], "claude")
+
         # Worktree 1 can write in-scope, CANNOT write out-of-scope, CANNOT forge receipt.json, and stops on PAUSED!
         self.assertTrue(check_write_guard(self.store, "T-01", "src/export/csv_out.py")["allowed"])
         with self.assertRaises(BlockedError) as scope_err:

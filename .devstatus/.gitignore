@@ -1,0 +1,4 @@
+# Local runtime state never committed to Git
+/local/
+*.lock
+.pending-*

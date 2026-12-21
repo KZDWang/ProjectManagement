@@ -6,14 +6,17 @@ import re
 import shlex
 from typing import Any, Dict, List, Optional, Tuple
 
+from .acceptance import needs_plan
 from .errors import BlockedError
+from .evidence import material_pins
 from .journal import TaskJournal
 from .models import TaskRecord
+from .policy import limits_writes, require_access
 from .specs import inspect_specs
 from .store import ProjectStore
 from .tasks import get_claims, load_task, unmet_dependencies
 from .verify import evaluate_receipt
-from .workspace import capture_workspace, matches_task_scope
+from .workspace import capture_workspace, matches_task_scope, selected_repos
 
 
 def _locate_repo_for_path(store: ProjectStore, resolved: Path) -> Optional[Tuple[str, str]]:
@@ -57,13 +60,30 @@ def check_task_writable(store: ProjectStore, task_id: str, *, action: str = "wri
     by_id = {r["id"]: r for r in j_view["state"]["history"]}
     for eid in j_view["state"]["limits"].values():
         lim = by_id.get(eid, {})
-        if lim.get("action", "all") in ("all", "write", "edit"):
+        if limits_writes(lim.get("action", "all")):
             raise BlockedError(
                 "ACTIVE_LIMIT",
                 f"Blocked {action}: active limit '{eid}' on task '{task_id}' ({lim.get('text')}).",
             )
 
+    if any(pin.get("withdrawn") for pin in material_pins(store, task_id).values()):
+        raise BlockedError("MATERIAL_WITHDRAWN", "Ask the owner to replace the withdrawn task input.")
+
     return task
+
+
+def check_read_guard(
+    store: ProjectStore, task_id: Optional[str], path: str, *, base_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    resolved = ((base_dir or store.workspace_root) / path).resolve()
+    require_access(resolved, tree=True)
+    location = _locate_repo_for_path(store, resolved)
+    if location is None or not task_id or ".git" in Path(location[1]).parts:
+        raise BlockedError("READ_NOT_AUTHORIZED", "Select an authorized task and project before reading.")
+    task = load_task(store, task_id)
+    if location[0] not in selected_repos(store, task.scope, task.repositories):
+        raise BlockedError("READ_NOT_AUTHORIZED", "Repository is outside this task. Request access before reading.")
+    return {"allowed": True, "task_id": task_id, "path": path}
 
 
 def check_write_guard(
@@ -77,6 +97,7 @@ def check_write_guard(
     anchor = (base_dir or store.workspace_root).resolve()
     resolved = (anchor / target_path).resolve() if not Path(target_path).is_absolute() else Path(target_path).resolve()
 
+    require_access(resolved, tree=True)
     # 1. Always block direct agent edits to .devstatus/**, runtime_dir/**, and .claude/settings.json
     if (
         resolved == store.contract_dir
@@ -106,6 +127,9 @@ def check_write_guard(
             f"Blocked write outside workspace '{store.workspace_root}': {resolved}",
         )
 
+    if repo_loc is not None and ".git" in Path(repo_loc[1]).parts:
+        raise BlockedError("GIT_METADATA_PROTECTED", "Task write scope does not include Git metadata.")
+
     # 3. Global cross-worktree claim check — runs even when `task_id` is None!
     claims = get_claims(store)
     repos = store.repositories
@@ -132,11 +156,13 @@ def check_write_guard(
                 )
 
     if task_id is None:
-        return {"allowed": True, "reason": "No active task bound; no foreign worktree claim matched."}
+        raise BlockedError("TASK_REQUIRED", "Select a registered, authorized task before editing.")
 
     # 4. Task-specific control, claim, dependency, and limit checks
     task = check_task_writable(store, task_id, action=f"write to '{target_path}'")
 
+    if repo_loc is None or repo_loc[0] not in selected_repos(store, task.scope, task.repositories):
+        raise BlockedError("OUT_OF_SCOPE_WRITE", "Repository is outside the task's write authorization.")
     if task.scope:
         allowed_in_scope = False
         if repo_loc is not None:
@@ -286,6 +312,42 @@ def check_bash_guard(store: ProjectStore, command: str) -> Dict[str, Any]:
     return {"allowed": True, "reason": "No write to DevStatus state detected."}
 
 
+def check_delivery(store: ProjectStore, task_id: str, action: str) -> None:
+    """A task never grants permission to send code to another branch or service."""
+    state = TaskJournal(store, task_id).show()["state"]
+    for row in state["history"]:
+        if row["active"] and row["kind"] == "LIMIT" and row.get("action", "all") in ("all", action):
+            raise BlockedError("ACTIVE_LIMIT", f"Blocked {action} on {task_id}: {row['text']}")
+    raise BlockedError("DELIVERY_NOT_GRANTED", f"Task {task_id} does not authorize {action}. Check separate host approval.")
+
+
+def check_shell_action(store: ProjectStore, task_id: Optional[str], command: str) -> Dict[str, Any]:
+    """Only forward structured, bounded operations. Shell programs need host authorization."""
+    result = check_bash_guard(store, command)
+    words = _tokenize(command)
+    if words and words[0] in {"devstatus", "./devstatus"} and len(words) > 1 and task_id:
+        if not any(c in command for c in "$`<>\n;&|()") and "-C" not in words and "--cwd" not in words:
+            if words[1] in {"brief", "status", "handoff", "history", "diff", "verify"}:
+                if words[2:] in ([], [task_id], ["-t", task_id]):
+                    return result
+            if words[1:3] == ["guard", "--write"] and len(words) == 4 and not words[3].startswith("-"):
+                return result
+            if words[1:] == ["handoff", task_id, "--unbounded"]:
+                return result
+            if words[1:3] == ["verify", "--base"] and len(words) == 5 and words[4] == task_id and not words[3].startswith("-"):
+                return result
+            if words[1:] == ["acceptance", "show", task_id]:
+                return result
+            if words[1:4] == ["acceptance", "plan", task_id]:
+                options = words[4:]
+                if (len(options) % 2 == 0 and "--check" in options[::2] and "--by" in options[::2]
+                        and set(options[::2]) <= {"--by", "--check", "--test-file"}):
+                    return result
+            if words[1] == "log" and not any(t.startswith(("--task", "-t")) for t in words[2:]):
+                return result
+    raise BlockedError("SHELL_APPROVAL_REQUIRED", "Use a guarded tool or request explicit host approval for this shell operation.")
+
+
 def check_stop_guard(store: ProjectStore, task_id: Optional[str]) -> Dict[str, Any]:
     """Completion gate for Stop hooks: allow stopping if PAUSED, block premature finish if verification is STALE/FAILED."""
     if task_id is None:
@@ -295,8 +357,12 @@ def check_stop_guard(store: ProjectStore, task_id: Optional[str]) -> Dict[str, A
     if task.control.state in ("PAUSED", "CLOSED"):
         return {"allowed": True, "task_id": task_id, "reason": f"Task is {task.control.state}."}
 
+    if any(pin.get("withdrawn") for pin in material_pins(store, task_id).values()):
+        raise BlockedError("MATERIAL_WITHDRAWN", "Ask the owner to replace the withdrawn task input.")
     has_receipt = store.receipt_file(task_id).is_file()
-    if not has_receipt and not task.verify_cmd:
+    if not has_receipt and not task.verify_cmd and not needs_plan(store, task, inspect_specs(store, task_id)):
+        if task.required_specs and inspect_specs(store, task_id, required_purposes=list(task.required_specs))["issues"]:
+            raise BlockedError("SPEC_INCOMPLETE", "Required specifications are incomplete.")
         return {"allowed": True, "task_id": task_id, "reason": "No verification gate configured."}
 
     snap = capture_workspace(
@@ -308,13 +374,16 @@ def check_stop_guard(store: ProjectStore, task_id: Optional[str]) -> Dict[str, A
     ver = evaluate_receipt(store, task, snap, spec_view)
 
     if ver.status != "VALID_PASS":
-        cmd_hint = task.verify_cmd or ver.command or "<test-command>"
+        hint = (f"Run `devstatus verify {task_id}` before stopping." if task.verify_cmd
+                else "Ask the owner to pin the verification command.")
+        if ver.acceptance.get("coverage_required") and ver.acceptance.get("review") != "REVIEWED":
+            hint = f"Check coverage with `devstatus acceptance show {task_id}`."
         reasons = "; ".join(ver.stale_reasons) or f"{ver.verdict}/{ver.applicability}"
         raise BlockedError(
             "VERIFICATION_REQUIRED_BEFORE_STOP",
             f"Cannot finish turn with unverified changes on task '{task_id}' ({reasons}). "
-            f"Run `devstatus verify -t {task_id} -- {cmd_hint}` before stopping.",
+            f"{hint}",
             details={"verification": ver.to_dict(include_receipt=False)},
         )
 
-    return {"allowed": True, "task_id": task_id, "verification": ver.status}
+    return {"allowed": True, "task_id": task_id, "verification": ver.status, "snapshot_warning": ver.snapshot_warning}

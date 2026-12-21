@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Self-contained walkthrough demonstrating DevStatus across edits, pauses, and Git worktrees."""
+"""An authorized task, an agent handoff, an expired receipt and an owner pause in a temporary Git repo."""
 from __future__ import annotations
 
 import os
@@ -14,8 +14,9 @@ CLI = str(ROOT / "devstatus")
 OWNER_ENV = {k: v for k, v in os.environ.items() if k not in ("DEVSTATUS_AGENT", "CLAUDECODE")}
 
 
-def run(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run([sys.executable, CLI, "-C", str(cwd), *args], capture_output=True, text=True, env=OWNER_ENV)
+def run(cwd: Path, *args: str, check: bool = True, agent: bool = False) -> subprocess.CompletedProcess[str]:
+    env = dict(OWNER_ENV, DEVSTATUS_AGENT="1") if agent else OWNER_ENV
+    proc = subprocess.run([sys.executable, CLI, "-C", str(cwd), *args], capture_output=True, text=True, env=env)
     if check and proc.returncode != 0:
         raise RuntimeError(f"Command failed ({proc.returncode}): {args}\n{proc.stderr}")
     return proc
@@ -42,10 +43,8 @@ def main() -> int:
         subprocess.run(["git", "add", "."], cwd=repo, check=True)
         subprocess.run(["git", "commit", "-qm", "Initial baseline"], cwd=repo, check=True)
 
-        print("=== 1. Initialize DevStatus + Claude Code / Codex / Hermes hooks ===")
-        print(run(repo, "init", "--host", "all").stdout.strip())
-
-        print("\n=== 2. Create task, adopt spec, log a prior pitfall, and verify ===")
+        print("=== 1. Owner sets the task scope, specification and check ===")
+        print(run(repo, "init").stdout.strip())
         run(
             repo,
             "task",
@@ -63,19 +62,24 @@ def main() -> int:
             "--claim",
         )
         run(repo, "spec", "adopt", "docs/export-spec.md", "--version", "v1")
-        run(repo, "log", "--failed", "Naive str.split(',') broke on 'Harbor,Q1'", "--next", "Keep csv.writer")
-        print(run(repo, "verify", "--", sys.executable, "tests/test_exporter.py").stdout.strip())
+        print("\n=== 2. Agent reads the brief, logs a pitfall and runs the pinned check ===")
+        print(run(repo, "brief", agent=True).stdout.strip())
+        run(repo, "log", "--failed", "Naive str.split(',') broke on 'Harbor,Q1'", "--next", "Keep csv.writer", agent=True)
+        print(run(repo, "verify", agent=True).stdout.strip())
+        print(run(repo, "brief", agent=True).stdout.strip())
 
         print("\n=== 3. Simulate post-test edit -> receipt automatically turns STALE ===")
         (repo / "src/exporter.py").write_text((repo / "src/exporter.py").read_text() + "\n# extra tweak\n")
-        print(run(repo, "brief").stdout.strip())
+        print(run(repo, "brief", agent=True).stdout.strip())
 
         stop_check = run(repo, "guard", "--stop", check=False)
+        assert stop_check.returncode == 2 and "VERIFICATION_REQUIRED_BEFORE_STOP" in stop_check.stderr
         print(f"\nStop-gate exit code on STALE receipt: {stop_check.returncode} -> {stop_check.stderr.strip()}")
 
         print("\n=== 4. Human owner pauses task -> write guard blocks edits (exit 2) ===")
         run(repo, "task", "pause", "-r", "Waiting on Q2 schema confirmation")
         write_check = run(repo, "guard", "--write", "src/exporter.py", check=False)
+        assert write_check.returncode == 2 and "TASK_PAUSED" in write_check.stderr
         print(f"Write-gate exit code while PAUSED: {write_check.returncode} -> {write_check.stderr.strip()}")
 
     return 0

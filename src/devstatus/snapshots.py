@@ -11,14 +11,14 @@ from pathlib import Path
 import secrets
 import shlex
 import shutil
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from .atomic import now_utc_iso
 from .errors import ValidationError
 from .git_ops import ephemeral_exclude_pathspecs, run_git
 from .models import TaskRecord
 from .store import ProjectStore
-from .workspace import matches_task_scope
+from .workspace import matches_task_scope, selected_repos
 
 GREEN_REF_PREFIX = "refs/devstatus/green/"
 BACKUP_REF_PREFIX = "refs/devstatus/backup/"
@@ -75,25 +75,29 @@ def _pin_tree(repo_root: Path, tree: str, ref: str, message: str, *, chain: bool
     return commit
 
 
-def record_green(store: ProjectStore, task: TaskRecord) -> Dict[str, Any]:
+def record_green(store: ProjectStore, task: TaskRecord, stable: Callable[[], bool]) -> Dict[str, Any]:
     """Pin the current working tree of every task repository as the task's last-green snapshot."""
     repos = store.repositories
-    target = sorted(task.repositories) if task.repositories else sorted(repos)
+    target = selected_repos(store, task.scope, task.repositories)
     ref = GREEN_REF_PREFIX + task.id
     pinned: Dict[str, Dict[str, str]] = {}
-    for rid in target:
-        tree = capture_tree(repos[rid])
+    trees = {rid: capture_tree(repos[rid]) for rid in target}
+    if not stable():
+        raise ValidationError("UNSTABLE_SNAPSHOT", "Inputs changed while preparing the last-green snapshot.")
+    for rid, tree in trees.items():
         commit = _pin_tree(repos[rid], tree, ref, f"devstatus: last green for {task.id}")
         pinned[rid] = {"tree": tree, "commit": commit, "ref": ref}
     return {"recorded_at": now_utc_iso(), "repos": pinned}
 
 
 def green_warning(receipt: Optional[Dict[str, Any]]) -> Optional[str]:
-    """Explain when the stored last-green snapshot is older than the latest passing run."""
-    err = (receipt or {}).get("green_error")
-    if not err:
+    """Distinguish an old recovery point from no recovery point at all."""
+    if not receipt or not receipt.get("green_error"):
         return None
-    return f"The latest passing run could not be snapshotted ({err}); comparing against an older green run."
+    green = receipt.get("last_green")
+    if isinstance(green, dict) and green.get("repos"):
+        return "Latest pass was not saved as a snapshot. Diff and rewind use an older run."
+    return "Latest pass was not saved as a snapshot. Diff and rewind are unavailable."
 
 
 def _require_green(receipt: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, str]]:
@@ -102,7 +106,7 @@ def _require_green(receipt: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, str
     if not isinstance(repos, dict) or not repos:
         raise ValidationError(
             "NO_GREEN_SNAPSHOT",
-            "No last-green snapshot recorded for this task yet. Run `devstatus verify` until it passes.",
+            green_warning(receipt) or "No last-green snapshot recorded for this task yet.",
         )
     return repos
 
@@ -123,7 +127,7 @@ def changes_since_green(store: ProjectStore, task: TaskRecord, receipt: Optional
     default_repo = "default" if "default" in repos else sorted(repos)[0]
     changes: List[Dict[str, str]] = []
     for rid, pin in sorted(green.items()):
-        if rid not in repos:
+        if rid not in selected_repos(store, task.scope, task.repositories):
             continue
         root = repos[rid]
         if not _object_exists(root, pin["tree"]):

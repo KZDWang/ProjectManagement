@@ -1,0 +1,9 @@
+{
+  "project": "devstatus",
+  "repositories": {
+    "default": {
+      "root": "."
+    }
+  },
+  "schema": "devstatus-config/2"
+}

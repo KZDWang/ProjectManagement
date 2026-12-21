@@ -1,85 +1,61 @@
 # DevStatus
 
-**Git tracks what changed. Trackers track what's planned. DevStatus proves whether the next coding agent can safely continue.**
+**Resume a coding task with its decisions, allowed scope, failed attempts and test evidence.**
 
-When an AI coding agent resumes a task across sessions or parallel `git worktree`s, self-reported Markdown checkboxes lie:
-- Tests passed two hours ago, **before** `src/export.py` was edited.
-- A draft v3 spec exists, while only **v2** is formally adopted.
-- Another agent in a sibling `git worktree` already claimed `src/export/**`.
-- A human owner **paused** the task waiting on an upstream API decision.
+DevStatus is a local Python CLI for coding agents and developers. It uses Git and the Python 3.9+ standard library. Keep your existing issue tracker, review process and CI. You can reuse an issue ID as the task ID. No account, server or background worker is required.
 
-`devstatus` is a **zero-dependency, local-first CLI** (Python 3.9+ standard library + built-in SQLite WAL/FTS5) that turns task state, spec adoption, test receipts, and worktree claims into **deterministic, proof-carrying handoffs and pre-tool guardrails** for Claude Code, OpenAI Codex, Hermes Agent, and human developers.
+## Start with one task
 
----
+Try the [self-contained demo](examples/demo_walkthrough.py) with `python3 examples/demo_walkthrough.py`. It creates a temporary Git repository, makes a test receipt stale and checks that an owner pause blocks edits.
 
-## Why DevStatus?
+In a project with an existing Python test suite, the owner sets up an authorized task once. Adjust the scope and command to match your project.
 
-| Capability | Markdown TODOs / OpenSpec | Issue Graphs (`bd` / `td`) | Agent Memory (`MEMORY.md`) | **DevStatus** |
-| --- | --- | --- | --- | --- |
-| **Detects post-test code edits (`STALE`)** | No | No (self-reported `done`) | No | **Yes — pins file SHA-256 & names exact changed files** |
-| **Separates adopted spec vs agent draft** | No | No | No | **Yes — hash-chained `ADOPT` vs `DRAFT`/`CHOOSE`** |
-| **Zero binary Git merge conflicts** | Yes | Often uses binary DBs | Outside repo | **Yes — clean per-task JSON/MD in `.devstatus/`** |
-| **Shared across parallel `git worktree`s** | Diverges per branch | Requires sync/daemon | Machine-global | **Yes — live claims & cache in `<git-common-dir>/devstatus/`** |
-| **Prompt-cache-safe context + hard hooks** | Advisory text | Manual CLI calls | Frozen prefix | **Static `AGENTS.md` + ≤400-token capsule + exit-2 `guard`** |
-
----
-
-## 60-Second Quickstart
-
-Install globally with `pipx` / `uv` (or run `./devstatus` directly — zero third-party packages required):
-
-```bash
-uv tool install .
-# or: pip install -e .
+```sh
+devstatus init
+devstatus task new EXP-1 "Quote CSV fields containing commas" \
+  --scope 'src/**' --scope 'tests/**' \
+  --verify-cmd 'python3 -m unittest discover -s tests' --claim
 ```
 
-Inside any Git repository:
+### Three commands for the agent
 
-```bash
-# 1. Initialize .devstatus/ and install Claude Code / Codex / Hermes integrations
-devstatus init --host all
-
-# 2. Create and claim a scoped task
-devstatus task new T-01 "Quote-safe CSV export" \
-  --scope "src/export/**" --scope "tests/**" \
-  --require-spec spec \
-  --verify-cmd "pytest tests/test_export.py" \
-  --claim
-
-# 3. Formally adopt a specification (checks Markdown links & heading anchors)
-devstatus spec adopt docs/export-spec.md
-
-# 4. Log a failed hypothesis so the next session never repeats it
-devstatus log --failed "str.split(',') breaks on quoted titles" --next "Use csv.reader"
-
-# 5. Run tests and emit a hash-pinned receipt.json
-devstatus verify -- pytest tests/test_export.py
-
-# 6. Inspect the <=400-token handoff capsule
+```sh
 devstatus brief
-
-# 7. See (or undo) what changed since the last passing verify
-devstatus diff
-devstatus rewind          # dry run; add --yes to restore (current state is backed up to a local ref)
-
-# 8. In CI: receipts of open tasks must match the checkout and re-pass
-devstatus ci
-# Before a release, include closed tasks too
-devstatus ci --all
+devstatus log "Quoted fields still need a regression test" --next "Test a comma inside quotes"
+devstatus verify
 ```
 
-Output of `devstatus brief` after someone edits `src/export/csv.py` without re-running tests:
+On a new machine, fetch the branch with the task records and run `devstatus brief`. In a checkout of this project use `./devstatus`. Read the current goal, constraints, evidence, and next action before opening files. Inspect a summarized scope using `devstatus handoff` and check the actual target using `devstatus guard --write PATH`.
+
+Use `log` when there is something worth handing off. The command and limits travel with the task. The next session can run `devstatus brief` again. After a file changes, the previous result stays in history and the brief identifies the stale input.
 
 ```text
-[DevStatus] Task T-01: Quote-safe CSV export | State: ACTIVE | Branch: main | Claimed: agent @ this worktree
-Adopted specs: spec=v1 (MATCH, .devstatus/tasks/T-01/specs/spec-v1.md)
-Verification: PASS / STALE (`pytest tests/test_export.py`) — Inputs changed since receipt: src/export/csv.py
-Allowed write scope: src/export/**, tests/**
-Prior failed attempts (do not repeat): [attempt-a1b2] str.split(',') breaks on quoted titles
-Next step: Keep csv.reader
+[DevStatus] Task EXP-1: Quote CSV fields containing commas | State: ACTIVE | Round: 1 | Branch: main | Claimed: agent @ this worktree
+Task actions: read, edit_in_scope, verify, log | Delivery: NOT_GRANTED
+Verification: PASS / STALE (`python3 -m unittest discover -s tests`) — Inputs changed since receipt: src/exporter.py
+Work: ACTIVE | Test: STALE | Coverage review: NOT_REVIEWED | Acceptance: NOT_ACCEPTED
+Task scope: src/**, tests/**
+Checkpoint (task): Quoted fields still need a regression test [AGENT]
+Verification inputs: scope + known configs/scripts. Other dependencies unassessed.
+Next step: Verification is PASS/STALE. Run `devstatus verify EXP-1`.
 ```
 
----
+Cite the source of important working decisions with `devstatus log --decision TEXT --object TOPIC --evidence SOURCE`. Save an obstacle with `log --failed TEXT` and retire its reminder with `log --resolved ID REASON`. The complete history remains available. See the [one-minute handoff exercise](docs/product-scope.md#one-minute-handoff-exercise).
+
+A task can depend on files it cannot edit. Include each [additional verification input](docs/verification.md#read-only-dependencies) with `--verify-input`. Verification grants no permission to merge, push, or release.
+
+Install with `uv tool install .` or `pipx install .`. From the checkout you can run `./devstatus` directly. See [Getting Started](docs/getting-started.md) for host setup and [product scope](docs/product-scope.md) for the design boundary.
+
+## When you need more evidence
+
+| Need | Command |
+| --- | --- |
+| Inspect the full handoff or the reasons for a decision | `handoff`, `history`, `search` |
+| Check a proposed edit or recover from a failing change | `guard`, `diff`, `rewind` |
+| Adopt a specification or review a required checklist | `spec`, `acceptance` |
+| [Register committed edits](docs/release-checks.md#register-the-change) and check the PR | `impact register TASK --base origin/main`, `ci --base origin/main` |
+
+Existing requirements still apply. A new task can use a pinned test command without setting up formal acceptance. A passing command alone leaves acceptance at `NOT_ACCEPTED`. Add [historical records](docs/legacy-interfaces.md) only when a task uses them. [Legacy migration](docs/migration.md) is a separate offline rehearsal.
 
 ## Architecture: Git-Clean Contracts + Worktree-Shared Runtime
 
@@ -110,7 +86,7 @@ Next step: Keep csv.reader
 - **Claude Code (`--host cc`)**: Non-destructively configures `.claude/settings.json`:
   - `SessionStart`: Injects `devstatus brief` on start, `--resume`, `/clear`, and after compaction.
   - `UserPromptSubmit`: Re-injects only the brief lines that changed since the session last saw them (silent otherwise).
-  - `PreToolUse` (`Edit|Write|MultiEdit|NotebookEdit|Bash`): Blocks writes with exit code `2` when the task is `PAUSED`, claimed by another worktree, out of `scope`, or targeting DevStatus evidence; shell commands that write `.devstatus/` are blocked on a best-effort basis.
+  - `PreToolUse` checks `Read`, `Glob` and `Grep` against project authorization. It blocks writes with exit code `2` when the task is `PAUSED`, claimed by another worktree, out of `scope`, or targeting DevStatus evidence. The Bash hook permits a narrow set of DevStatus operations. Other shell operations need a separately authorized host path.
   - `Stop`: Blocks premature turn completion with exit code `2` if code changed after the last passing `devstatus verify`.
   - `permissions.deny` gets `Edit(/.devstatus/**)` and `Edit(/.git/devstatus/**)`, and `env.DEVSTATUS_AGENT=1` marks sessions as agent sessions so owner-only controls (resume, spec adopt, limits, forced close) are refused.
 - **OpenAI Codex (`--host codex`)**: Installs an invariant 12-line protocol block in `AGENTS.md` (preserving prefix prompt cache) while `.git/devstatus/claims.json` prevents parallel `--worktree` threads from colliding.
@@ -120,10 +96,11 @@ Next step: Keep csv.reader
 
 ## What Is and Is Not Proof
 
-Local receipts are claims. Hooks and deny rules stop casual forgery, but an agent with a shell can always
-work around local checks. The proof is `devstatus ci`: on a clean CI checkout it requires the receipt of every
-open task (every task, with `--all`) to match the checked-out files and re-runs its pinned verification command.
-Work that was never registered as a task is not covered.
+The brief reports work, tests, coverage review and acceptance separately. Review [task authorization and acceptance](docs/release-checks.md) before relying on these results. A successful base command can still leave required checks incomplete. Only reviewed evidence for every required check marks acceptance.
+
+The host must apply allowed and excluded roots before the first read. Configure `DEVSTATUS_ALLOW_ROOTS` and `DEVSTATUS_DENY_ROOTS` as appropriate. Host isolation and repository review remain essential because local actors can modify their own environment and files.
+
+CI checks registration against the supplied Git base. It also runs project baseline checks and selectively re-tests affected closed features. Indirect dependencies outside the configured watch paths remain unassessed. Use an isolated CI runner without production secrets.
 
 ## Deterministic Exit Codes
 
@@ -144,6 +121,9 @@ Work that was never registered as a task is not covered.
 - [Architecture](docs/architecture.md)
 - [Agent Integration](docs/agent-integration.md)
 - [Verification & Exit Codes](docs/verification.md)
+- [Task authorization, CI and acceptance](docs/release-checks.md)
+- [Materials and deployment observations](docs/legacy-interfaces.md)
+- [Protected workspace migration rehearsal](docs/migration.md)
 - [Contributing](CONTRIBUTING.md)
 
 Licensed under [Apache 2.0](LICENSE).

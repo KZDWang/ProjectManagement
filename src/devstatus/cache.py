@@ -85,8 +85,12 @@ def _stream_file_sha256(path: Path) -> Tuple[os.stat_result, str]:
 class StateCache:
     """Self-healing SQLite cache shared across worktrees via <git-common-dir>/devstatus/state.sqlite."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, memory_only: bool = False) -> None:
         self.db_path = db_path
+        if memory_only:
+            self._conn = sqlite3.connect(":memory:")
+            self._conn.executescript(_SCHEMA_SQL)
+            return
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = self._open_or_reset()
 

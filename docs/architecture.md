@@ -34,8 +34,15 @@ DevStatus separates **Git-committed team contracts** from **worktree-shared loca
 | `handoff.py` | Proof-carrying handoff assembly, related-failure recall by scope paths, ≤32 KiB bounding, ≤1,500-char `brief`. |
 | `guard.py` | Pre-tool write guard, best-effort Bash evidence guard, and unverified-turn completion gate (`--stop`). |
 | `hosts.py` | Idempotent host setup (hooks, deny rules, env) and the Claude Code hook handler, incl. per-session brief deltas. |
+| `acceptance.py` | Versioned criteria, executable checks, independent coverage review and result reconciliation. |
+| `impact.py` | Merge-base registration, required documents, conditional exceptions and regression selection. |
+| `evidence.py` | Read-only material pins and historical observations for the task. Adopted inputs affect verification. Deployment history is informational. |
+| `records.py` | Optional commands to archive materials and register observations. |
+| `migration.py` | Independent checkout preflight, frozen candidate, backup verification and rollback. |
 | `commands.py` | One `cmd_*` handler per subcommand with JSON/human output formatting. |
 | `cli.py` | Declarative `argparse` tree, dispatch, and exit-code mapping. |
+
+The [product boundary](product-scope.md) keeps the daily CLI independent of optional command handlers. Record writers, impact analysis and migration are imported only on their respective command paths.
 
 ## Key Invariants
 

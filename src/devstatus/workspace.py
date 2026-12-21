@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import PurePosixPath
 import re
+import shlex
 from typing import Any, Dict, Iterable, List, Optional, Pattern, Sequence, Tuple
 
 from .atomic import digest
@@ -148,6 +149,21 @@ def _index_guard_token(store: ProjectStore, repo_ids: Iterable[str]) -> Dict[str
     return guard
 
 
+def selected_repos(
+    store: ProjectStore, scope: Optional[Sequence[str]], required: Optional[Sequence[str]],
+) -> List[str]:
+    repos = store.repositories
+    if not scope:
+        return sorted(required or repos)
+    default = "default" if "default" in repos else sorted(repos)[0]
+    included = {normalize_scope_pattern(p, default, repos)[0] for p in scope}
+    if "*" in included:
+        return sorted(required or repos)
+    if not included.issubset(set(required or repos)):
+        raise ValidationError("SCOPE_REPO_CONFLICT", "Scope names a repository outside the task's authorized repositories.")
+    return sorted(required or included)
+
+
 def capture_workspace(
     store: ProjectStore,
     *,
@@ -165,7 +181,7 @@ def capture_workspace(
     repos_map = store.repositories
     known_repo_ids = set(repos_map.keys())
     default_repo = "default" if "default" in repos_map else sorted(repos_map)[0]
-    target_repos = sorted(required_repos) if required_repos else sorted(repos_map)
+    target_repos = selected_repos(store, scope_rules, required_repos)
     for rid in target_repos:
         if rid not in repos_map:
             raise ValidationError("UNKNOWN_REPO", f"Repository '{rid}' is not registered in .devstatus/config.json.")
@@ -179,7 +195,7 @@ def capture_workspace(
         scoped_files: Dict[str, str] = {}
         all_conflicts: List[str] = []
 
-        with StateCache(store.cache_db) as cache:
+        with StateCache(store.cache_db, memory_only=store.read_only) as cache:
             for rid in target_repos:
                 root = repos_map[rid]
                 listing = list_repo_files(root)
@@ -259,6 +275,59 @@ def capture_workspace(
     )
 
 
+_CONFIG_INPUTS = ("config/**", "configs/**", "pyproject.toml", "pytest.ini", "setup.cfg",
+                  "tox.ini", "requirements*.txt", "uv.lock", "poetry.lock", "package.json", "package-lock.json")
+
+
+def extra_input_rules(store: ProjectStore, task: TaskRecord) -> Tuple[str, ...]:
+    """Read-only dependencies never participate in claims, write checks or rewind."""
+    patterns = set(task.verify_inputs)
+    if task.scope:
+        patterns.update("*:" + name for name in _CONFIG_INPUTS)
+        try:
+            tokens = shlex.split(task.verify_cmd or "")
+        except ValueError:
+            tokens = []
+        for token in tokens:
+            if token.startswith("-") or not token.endswith((".py", ".sh", ".js", ".rb", ".pl")):
+                continue
+            # Translate a literal script operand to the same qualified path as the scanner.
+            script = store.workspace_root / token
+            if ".." in script.parts or any(c in token for c in "*?[]:"):
+                continue
+            for rid, root in store.repositories.items():
+                if script.is_relative_to(root):
+                    patterns.add(f"{rid}:{script.relative_to(root).as_posix()}")
+    return tuple(sorted(patterns))
+
+
+def verification_manifest(
+    store: ProjectStore, task: TaskRecord, snapshot: WorkspaceSnapshot,
+) -> Tuple[str, Dict[str, str], List[str]]:
+    """Bind declared inputs and detected dependencies to the existing scope fingerprint."""
+    rules = extra_input_rules(store, task)
+    files = dict(snapshot.scoped_files if task.scope else snapshot.all_files)
+    repos = store.repositories
+    single = list(repos) == ["default"]
+    default = "default" if "default" in repos else sorted(repos)[0]
+    missing = set(task.verify_inputs)
+    for key in snapshot.all_files:
+        if key in files and not missing:
+            continue
+        rid, name = ("default", key) if single else key.split(":", 1)
+        if matches_task_scope(rid, name, rules, default_repo=default, known_repos=repos):
+            files[key] = snapshot.all_files[key]
+            for rule in tuple(missing):
+                if matches_task_scope(rid, name, [rule], default_repo=default, known_repos=repos):
+                    missing.remove(rule)
+    base = snapshot.task_input_sha256 if task.scope else snapshot.workspace_sha256
+    assert base is not None
+    extras = {k: v for k, v in files.items() if task.scope and k not in snapshot.scoped_files}
+    if extras or task.verify_inputs:
+        base = digest(["verification-inputs/1", base, sorted(task.verify_inputs), extras])
+    return base, files, sorted(missing)
+
+
 def diff_against_manifest(current_files: Dict[str, str], recorded_files: Dict[str, str]) -> Dict[str, List[str]]:
     """Identify exact added, modified, and deleted paths relative to a verification receipt."""
     added = sorted(k for k in current_files if k not in recorded_files)
@@ -280,7 +349,7 @@ def changed_paths_in_scope(store: ProjectStore, task: TaskRecord, *, limit: int 
     known = set(repos)
     default_repo = "default" if "default" in repos else sorted(repos)[0]
     single = list(repos) == ["default"]
-    target = sorted(task.repositories) if task.repositories else sorted(repos)
+    target = selected_repos(store, task.scope, task.repositories)
 
     def _collect(lister: Any) -> List[str]:
         found: List[str] = []

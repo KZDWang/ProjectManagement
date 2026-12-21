@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import secrets
+import unicodedata
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .atomic import parse_timestamp, validate_id, visible_text
@@ -20,6 +21,7 @@ EVENT_KINDS = frozenset(
         "ATTEMPT",
         "START",
         "RESULT",
+        "RESOLVE",
         "CHECK",
         "WITHDRAW",
         "UNDO",
@@ -46,7 +48,13 @@ def validate_event_item(item: Dict[str, Any]) -> Dict[str, Any]:
 
     # Event IDs double as file names; lowercase them so case-insensitive file systems cannot merge two events.
     ev_id = validate_id(str(item.get("id") or f"{kind.lower()}-{secrets.token_hex(6)}"), "event_id").lower()
-    obj = validate_id(str(item.get("object") or "task"), "object")
+    # Topics are journal keys, never paths. Reserve ":" for the topic/action separator.
+    topic = item.get("object", "task")
+    obj = unicodedata.normalize("NFC", topic.strip(" ")) if isinstance(topic, str) else ""
+    if not 1 <= len(obj) <= 128 or not obj[0].isalnum() or any(not (c.isalnum() or c in " _.-") for c in obj):
+        raise ValidationError(
+            "INVALID_TOPIC", "Start the topic with a letter or number. Use up to 128 letters, numbers, spaces, _, . or -.",
+        )
     actor = validate_id(str(item.get("actor") or "agent"), "actor")
     text = str(item.get("text", "")).strip()
     if not visible_text(text):
@@ -60,7 +68,7 @@ def validate_event_item(item: Dict[str, Any]) -> Dict[str, Any]:
         "text": text,
     }
 
-    if kind in ("WITHDRAW", "UNDO", "RESULT", "REVOKE"):
+    if kind in ("WITHDRAW", "UNDO", "RESULT", "REVOKE", "RESOLVE"):
         ref = item.get("ref")
         if not ref:
             raise ValidationError("MISSING_EVENT_REF", f"Event kind '{kind}' requires a target 'ref' event ID.")
@@ -75,6 +83,10 @@ def validate_event_item(item: Dict[str, Any]) -> Dict[str, Any]:
             )
         normalized["outcome"] = outcome
 
+    if item.get("round") is not None:
+        if type(item["round"]) is not int or item["round"] < 1:
+            raise ValidationError("INVALID_ROUND", "Round must be a positive integer.")
+        normalized["round"] = item["round"]
     if "evidence" in item and item["evidence"] is not None:
         normalized["evidence"] = str(item["evidence"])
     if "input" in item and item["input"] is not None:
@@ -158,12 +170,21 @@ def _apply_event_to_acc(
 
     slot = f"{obj}:{item['action']}" if (kind == "LIMIT" and "action" in item) else obj
 
-    if kind in ("CHOOSE", "DECIDE"):
+    boundaries = acc.get("rounds", [])
+    current_round = len(boundaries) + 1
+    inferred = 1 + sum(parse_timestamp(stamp) <= min(eff_key, recorded_key) for stamp in boundaries)
+    round_id = item.get("round", inferred)
+    if round_id > inferred:
+        raise ValidationError("INVALID_ROUND", "Cannot assign work to a later round.")
+    if kind == "CHOOSE" and round_id != current_round:
+        pass  # A prior working choice belongs only to the historical view.
+    elif kind in ("CHOOSE", "DECIDE"):
         group = acc["choices" if kind == "CHOOSE" else "decisions"]
         current = acc["rows"].get(group.get(slot, ""))
         # The current value is the one that took effect LAST, not the one recorded last: back-filling an
         # earlier decision must not displace a newer one. Ties go to the later record.
-        if current is None or parse_timestamp(current["effective_at"]) <= eff_key:
+        # A late note from an earlier round cannot displace a newer decision.
+        if current is None or (current["round"], parse_timestamp(current["effective_at"])) <= (round_id, eff_key):
             group[slot] = ev_id
     elif kind == "LIMIT":
         prior_lim_id = acc["limits"].get(slot)
@@ -230,7 +251,7 @@ def _apply_event_to_acc(
                         f"Cannot start '{action}' on '{obj}': restricted by active limit '{lim_id}' ({lim_row['text']}).",
                     )
         for pend_id, att in acc["attempts"].items():
-            if att["result"] is None and att["object"] == obj:
+            if att["result"] is None and att["object"] == obj and att["round"] == round_id:
                 raise BlockedError(
                     "UNRESOLVED_ATTEMPT",
                     f"Unresolved attempt '{pend_id}' already in progress on '{obj}'. Record its RESULT first.",
@@ -240,15 +261,23 @@ def _apply_event_to_acc(
             "object": obj,
             "action": action,
             "started_at": envelope["at"],
+            "round": round_id,
             "workspace_sha256": envelope.get("workspace_sha256"),
             "result": None,
             "outcome": None,
         }
+    elif kind == "RESOLVE":
+        target = acc["rows"].get(item["ref"])
+        if (not target or target["kind"] not in ("ATTEMPT", "RESULT")
+                or target.get("outcome") not in {"FAIL", "FAILED", "BLOCKED", "INTERRUPTED"}):
+            raise ValidationError("INVALID_FAILURE_REF", "Resolve a failed ATTEMPT or RESULT by its event ID.")
+        round_id = target["round"]
     elif kind == "RESULT":
         ref = item["ref"]
         att = acc["attempts"].get(ref)
         if not att or att["result"] is not None:
             raise ValidationError("UNKNOWN_ATTEMPT_REF", f"RESULT references unknown or already resolved attempt '{ref}'.")
+        round_id = att["round"]
         att["result"] = ev_id
         att["outcome"] = item["outcome"]
 
@@ -258,6 +287,7 @@ def _apply_event_to_acc(
     row = {
         **item,
         "n": envelope["n"],
+        "round": round_id,
         "at": envelope["at"],
         "effective_at": eff_str,
         "until": until_str,
@@ -288,6 +318,7 @@ def _dedupe_failures(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             "paths": r.get("paths", []),
             "applicability": r["applicability"],
             "at": r["at"],
+            "until": r.get("until"),
             "count": (prev["count"] if prev else 0) + 1,
             "ids": (prev["ids"] if prev else []) + [r["id"]],
         }
@@ -307,6 +338,7 @@ def _finalize_view(
         if e["item"].get("kind") == "REVOKE" and "ref" in e["item"]
     }
 
+    current_round = 1 + len(acc.get("rounds", []))
     history: List[Dict[str, Any]] = []
     choices = dict(acc["choices"])
     decisions = dict(acc["decisions"])
@@ -320,6 +352,8 @@ def _finalize_view(
         withdrawn_by = acc["removed"].get(ev_id)
 
         active = not expired and not is_revoked and withdrawn_by is None
+        if row["kind"] in ("ATTEMPT", "START", "RESULT", "CHECK", "CHOOSE") and row["round"] != current_round:
+            active = False
         if row["kind"] == "CHOOSE" and choices.get(row["object"]) != ev_id:
             active = False
         if row["kind"] == "DECIDE" and decisions.get(row["object"]) != ev_id:
@@ -351,6 +385,37 @@ def _finalize_view(
         history.append(row)
 
     by_id = {r["id"]: r for r in history}
+    # Resolutions retire reminders, never the underlying evidence. A later failed
+    # attempt (even with the same wording) starts a fresh reminder.
+    resolved: Dict[str, str] = {}
+    retired: Dict[Tuple[str, str, Tuple[str, ...]], str] = {}
+    later_pass = None
+    for row in reversed(history):
+        if not row["active"]:
+            continue
+        if row["kind"] == "RESOLVE":
+            resolved[row["ref"]] = row["id"]
+        elif row["kind"] == "CHECK" and row["origin"] == "TOOL":
+            if row.get("outcome") == "PASS":
+                later_pass = row["id"]
+            elif later_pass:
+                resolved[row["id"]] = later_pass
+        if row["kind"] in ("ATTEMPT", "RESULT") and row.get("outcome") in ("FAILED", "FAIL", "INTERRUPTED", "BLOCKED"):
+            key = (row["object"], row["text"].strip().casefold(), tuple(row.get("paths", [])))
+            if row["id"] in resolved:
+                retired[key] = resolved[row["id"]]
+            elif key in retired:
+                resolved[row["id"]] = retired[key]
+        if row["id"] in resolved:
+            row.update(active=False, applicability="RESOLVED", resolved_by=resolved[row["id"]])
+    # Only the newest checkpoint per subject in this round is current.
+    checkpoints: Dict[str, str] = {}
+    for row in reversed(history):
+        if row["active"] and row["kind"] == "NOTE":
+            if row["round"] != current_round or row["object"] in checkpoints:
+                row["active"] = False
+            else:
+                checkpoints[row["object"]] = row["id"]
     for group in (choices, decisions):
         for k, eid in list(group.items()):
             if not by_id.get(eid, {}).get("active"):
@@ -363,7 +428,7 @@ def _finalize_view(
     pending = [
         att_id
         for att_id, att in acc["attempts"].items()
-        if att["result"] is None and att_id not in revoked
+        if att["result"] is None and att_id not in revoked and att["round"] == current_round
     ]
     failed_attempts = [
         r
@@ -376,16 +441,18 @@ def _finalize_view(
     # Recompute latest_next_step from remaining non-revoked rows
     latest_next: Optional[str] = None
     for r in history:
-        if r["applicability"] != "REVOKED" and r.get("next_step"):
+        if r["round"] == current_round and r["active"] and r.get("next_step"):
             latest_next = r["next_step"]
 
     return {
+        "round": current_round,
         "choices": choices,
         "decisions": decisions,
         "limits": limits,
         "attempts": copy.deepcopy(acc["attempts"]),
         "pending": pending,
         "scheduled": copy.deepcopy(acc["scheduled"]),
+        "checkpoints": checkpoints,
         "failed_attempts": _dedupe_failures(failed_attempts)[-10:],
         "latest_next_step": latest_next,
         "conflicts": list(acc.get("conflicts", [])),

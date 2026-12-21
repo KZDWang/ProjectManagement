@@ -3,13 +3,13 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import unquote
 
 from .atomic import (
-    append_jsonl_line,
     atomic_write_bytes,
     atomic_write_json,
+    canonical_bytes,
     file_lock,
     has_bidi_override,
     load_json_file,
@@ -21,6 +21,7 @@ from .atomic import (
     visible_text,
 )
 from .errors import BlockedError, IntegrityError, ValidationError
+from .policy import require_access
 from .store import ProjectStore, resolve_effective_control
 
 SPEC_DECISION_SCHEMA = "devstatus-spec-decision/2"
@@ -86,7 +87,10 @@ def parse_markdown_structure(text: str) -> Tuple[Set[str], List[str], List[Dict[
     return anchors, links, issues
 
 
-def validate_markdown_file(doc_path: Path, workspace_root: Path) -> List[Dict[str, Any]]:
+def validate_markdown_file(
+    doc_path: Path, workspace_root: Path, authorize: Optional[Callable[[Path], None]] = None,
+    *, origin: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
     """Verify UTF-8 visibility, bidi safety, relative link targets, and target heading anchors."""
     issues: List[Dict[str, Any]] = []
     try:
@@ -121,10 +125,17 @@ def validate_markdown_file(doc_path: Path, workspace_root: Path) -> List[Dict[st
             issues.append({"code": "UNSUPPORTED_LINK", "link": link})
             continue
 
-        target_file = doc_path.resolve() if not name else (doc_path.parent / name).resolve()
+        # Keep resolving relative links beside the original document after archival.
+        source = origin or doc_path
+        target_file = (source.parent / name).resolve() if name else doc_path.resolve()
+        if target_file == source:
+            target_file = doc_path.resolve()
         if target_file != workspace_root and workspace_root not in target_file.parents:
             issues.append({"code": "LINK_OUTSIDE_WORKSPACE", "link": link})
             continue
+        require_access(target_file)
+        if authorize:
+            authorize(target_file)
         if not target_file.is_file():
             issues.append({"code": "BROKEN_REFERENCE", "link": link, "target": _rel_display(target_file, workspace_root)})
             continue
@@ -241,10 +252,13 @@ def record_spec_decision(
         )
 
     src_resolved = source_file.resolve()
+    if store.workspace_root not in src_resolved.parents:
+        raise BlockedError("OUTSIDE_WORKSPACE_READ", "The spec must be inside the authorized workspace.")
+    store.require_task_source(task_id, src_resolved)
     if not src_resolved.is_file():
         raise ValidationError("SPEC_SOURCE_NOT_FOUND", f"Specification file not found: {source_file}")
 
-    md_issues = validate_markdown_file(src_resolved, store.workspace_root)
+    md_issues = validate_markdown_file(src_resolved, store.workspace_root, lambda p: store.require_task_source(task_id, p))
     blocking_md = [i for i in md_issues if i["code"] in ("INVALID_UTF8", "EMPTY_MARKDOWN", "AMBIGUOUS_BIDI", "BROKEN_REFERENCE", "MISSING_ANCHOR")]
     if kind == "ADOPT" and blocking_md:
         raise BlockedError(
@@ -287,28 +301,42 @@ def record_spec_decision(
 
         supersedes = adopted_entries[-1]["id"] if (kind == "ADOPT" and adopted_entries) else None
 
+        now = now_utc_iso()
+        eff = effective_at or now
+        parse_timestamp(eff)
+        if until is not None and parse_timestamp(until) <= parse_timestamp(eff):
+            raise ValidationError("INVALID_INTERVAL", "Spec 'until' timestamp must be after 'effective_at'.")
+
         if copy_into_task:
-            dest_rel = f".devstatus/tasks/{task_id}/specs/{purpose}-{version}.md"
-            dest_path = store.workspace_root / dest_rel
-            atomic_write_bytes(dest_path, raw_bytes)
-            canonical_spec = store.specs_dir(task_id) / f"{purpose}.md"
-            if kind == "ADOPT" or not canonical_spec.exists():
-                atomic_write_bytes(canonical_spec, raw_bytes)
-            stored_path = dest_rel
+            # Preserve the original default layout. Separate other purposes and
+            # versions, including on case-insensitive macOS filesystems.
+            folder = store.specs_dir(task_id)
+            suffix = sha256_bytes(f"{purpose}/{version}".encode())
+            dest_path = folder / "versions" / suffix / "spec.md"
+            if purpose == "spec" and re.fullmatch(r"v[0-9]+", version):
+                dest_path = folder / f"spec-{version}.md"
+            stored_path = dest_path.relative_to(store.workspace_root).as_posix()
+            if dest_path.resolve() != dest_path:
+                raise ValidationError("UNSAFE_DESTINATION", "Spec archive cannot follow links.")
+            if dest_path.exists():
+                if dest_path.read_bytes() != raw_bytes:
+                    raise ValidationError("SPEC_ARCHIVE_CONFLICT", "Refusing to overwrite an existing archive.")
+            else:
+                atomic_write_bytes(dest_path, raw_bytes)
+            # An alias in an older checkout may itself be a pinned archive.
+            alias = folder / f"{purpose}.md"
+            reserved = {str(e["path"]).casefold() for e in chain}
+            if kind == "ADOPT" and alias.relative_to(store.workspace_root).as_posix().casefold() not in reserved:
+                atomic_write_bytes(alias, raw_bytes)
         else:
             if store.workspace_root not in src_resolved.parents:
                 raise ValidationError("OUTSIDE_WORKSPACE", "Referenced spec file must live inside workspace.")
             stored_path = src_resolved.relative_to(store.workspace_root).as_posix()
 
-        now = now_utc_iso()
-        eff = effective_at or now
-        parse_timestamp(eff)
-        if until is not None:
-            if parse_timestamp(until) <= parse_timestamp(eff):
-                raise ValidationError("INVALID_INTERVAL", "Spec 'until' timestamp must be after 'effective_at'.")
-
         next_n = len(chain) + 1
         decision_id = f"{purpose}-{version}-{kind.lower()}-{next_n}"
+        if len(decision_id) > 128:
+            decision_id = "decision-" + sha256_bytes(decision_id.encode())
         prev_sha = chain[-1]["entry_sha256"] if chain else None
 
         entry: Dict[str, Any] = {
@@ -330,7 +358,9 @@ def record_spec_decision(
             "effective_at": eff,
             "until": until,
         }
-        line_bytes = append_jsonl_line(store.decisions_file(task_id), entry, mode=0o644)
+        ledger = store.decisions_file(task_id)
+        line_bytes = canonical_bytes(entry) + b"\n"
+        atomic_write_bytes(ledger, (ledger.read_bytes() if ledger.exists() else b"") + line_bytes)
         new_head = sha256_bytes(line_bytes.rstrip(b"\n"))
         atomic_write_json(_witness_path(store, task_id), {"count": next_n, "head": new_head}, pretty=True)
         return {**entry, "entry_sha256": new_head, "markdown_issues": md_issues}
@@ -389,6 +419,9 @@ def inspect_specs(
         md_gaps: List[Dict[str, Any]] = []
         if current_adopted is not None:
             spec_file = store.workspace_root / current_adopted["path"]
+            if store.workspace_root not in spec_file.resolve().parents:
+                raise BlockedError("OUTSIDE_WORKSPACE_READ", "Spec archive leaves the authorized workspace.")
+            store.require_task_source(task_id, spec_file)
             if not spec_file.is_file():
                 integrity = "MISSING"
                 issues.append({"code": "SPEC_FILE_MISSING", "purpose": purpose, "path": current_adopted["path"]})
@@ -405,7 +438,11 @@ def inspect_specs(
                         }
                     )
                 else:
-                    md_gaps = validate_markdown_file(spec_file, store.workspace_root)
+                    origin = store.workspace_root / (current_adopted.get("origin_path") or current_adopted["path"])
+                    store.require_task_source(task_id, origin)
+                    md_gaps = validate_markdown_file(
+                        spec_file, store.workspace_root, lambda p: store.require_task_source(task_id, p), origin=origin,
+                    )
                     integrity = "MATCH" if not md_gaps else "MARKDOWN_ISSUES"
                     for g in md_gaps:
                         issues.append({**g, "purpose": purpose})

@@ -6,6 +6,28 @@ on:
   pull_request:
 
 jobs:
+  change-registration:
+    name: DevStatus PR checks
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check registration and reproduce task evidence
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          test -n "$BASE_SHA"
+          python3 devstatus ci --base "$BASE_SHA" --json
+
   lint-and-typecheck:
     runs-on: ubuntu-latest
     steps:

@@ -8,7 +8,8 @@ import secrets
 from typing import Any, Dict, List, Optional, Tuple
 
 from .atomic import atomic_write_bytes, atomic_write_json, file_lock, load_json_file, parse_timestamp, validate_id
-from .errors import ValidationError
+from .errors import BlockedError, ValidationError
+from .policy import permitted, require_access
 from .git_ops import GitInfo, discover_git_info
 
 CONFIG_SCHEMA = "devstatus-config/2"
@@ -23,6 +24,7 @@ class ProjectStore:
     runtime_dir: Path        # <git-common-dir>/devstatus (worktree-shared local runtime) or .devstatus/local
     git_info: Optional[GitInfo]
     config: Dict[str, Any]
+    read_only: bool = False
 
     @property
     def project_name(self) -> str:
@@ -47,6 +49,20 @@ class ProjectStore:
             target = self.workspace_root if rel == "." else (self.workspace_root / rel).resolve()
             repos[repo_id] = target
         return repos
+
+    def require_task_source(self, task_id: str, path: Path) -> None:
+        """Check the project boundary before reading source documents or evidence."""
+        from_root = path.resolve()
+        require_access(from_root)
+        if self.workspace_root not in from_root.parents or ".git" in from_root.relative_to(self.workspace_root).parts:
+            raise BlockedError("OUTSIDE_WORKSPACE_READ", "Source must be inside the authorized workspace.")
+        if self.task_dir(task_id) in from_root.parents:
+            return
+        task = load_json_file(self.task_file(task_id))[0]
+        repos = self.repositories
+        allowed = task.get("repositories") or repos.keys()
+        if not any(repos.get(rid) in from_root.parents for rid in allowed):
+            raise BlockedError("READ_NOT_AUTHORIZED", "The task has no read access to this repository.")
 
     def task_dir(self, task_id: str) -> Path:
         validate_id(task_id, "task_id")
@@ -158,11 +174,11 @@ def read_shared_controls(store: ProjectStore) -> Dict[str, Dict[str, Any]]:
     try:
         doc, _ = load_json_file(store.controls_file)
         controls = doc.get("controls", {})
-        if not isinstance(controls, dict):
-            return {}
+        if not isinstance(controls, dict) or any(not isinstance(v, dict) for v in controls.values()):
+            raise BlockedError("CONTROL_UNAVAILABLE", "Malformed shared task controls.")
         return {str(k): v for k, v in controls.items() if isinstance(v, dict)}
-    except Exception:
-        return {}
+    except (OSError, ValidationError) as exc:
+        raise BlockedError("CONTROL_UNAVAILABLE", "Cannot verify the shared pause state.") from exc
 
 
 def write_shared_control(store: ProjectStore, task_id: str, control: Dict[str, Any]) -> None:
@@ -197,9 +213,11 @@ def resolve_effective_control(
     return file_control
 
 
-def _find_contract_root(start_dir: Path) -> Optional[Path]:
+def find_contract_root(start_dir: Path) -> Optional[Path]:
     cur = start_dir.resolve()
     for candidate in (cur, *cur.parents):
+        if not permitted(candidate):
+            break
         if (candidate / ".devstatus" / "config.json").is_file():
             return candidate
     return None
@@ -221,6 +239,7 @@ def _validate_config(cfg: Dict[str, Any], workspace_root: Path) -> Dict[str, Any
     repos = cfg.get("repositories")
     if not isinstance(repos, dict) or not repos:
         raise ValidationError("INVALID_REPOSITORIES", "Config must declare at least one repository.")
+    roots: List[Path] = []
     for repo_id, spec in repos.items():
         validate_id(repo_id, "repo_id")
         if not isinstance(spec, dict) or not isinstance(spec.get("root"), str):
@@ -230,8 +249,14 @@ def _validate_config(cfg: Dict[str, Any], workspace_root: Path) -> Dict[str, Any
         if p.is_absolute() or ".." in p.parts:
             raise ValidationError("OUTSIDE_WORKSPACE", f"Repository '{repo_id}' root must be workspace-relative.")
         target = workspace_root if raw_root == "." else (workspace_root / p).resolve()
+        # A portfolio shares a task index. Do not inject any of it if the
+        # host excludes a member. Use independent roots for independent access.
+        require_access(target, tree=True)
         if target != workspace_root and workspace_root not in target.parents:
             raise ValidationError("OUTSIDE_WORKSPACE", f"Repository '{repo_id}' escapes workspace root.")
+        if any(target == prior or target in prior.parents or prior in target.parents for prior in roots):
+            raise BlockedError("OVERLAPPING_REPOSITORIES", "Register disjoint repository roots to keep task access separate.")
+        roots.append(target)
     return cfg
 
 
@@ -251,10 +276,16 @@ def init_store(
     *,
     project_name: Optional[str] = None,
     repositories: Optional[Dict[str, str]] = None,
+    standalone: bool = False,
 ) -> Tuple[ProjectStore, bool]:
     """Initialize .devstatus/ in a single Git repo or multi-repo workspace root. Idempotent."""
+    require_access(start_dir)
     git_info = discover_git_info(start_dir)
-    existing_root = _find_contract_root(start_dir)
+    if git_info:
+        require_access(git_info.toplevel, tree=True)
+    existing_root = find_contract_root(start_dir)
+    if standalone and existing_root is not None:
+        raise BlockedError("WORKSPACE_EXISTS", "A standalone checkout cannot inherit an existing workspace.")
     if existing_root is not None:
         workspace_root = existing_root
     elif repositories is not None:
@@ -272,7 +303,19 @@ def init_store(
 
     contract_dir = workspace_root / ".devstatus"
     cfg_path = contract_dir / "config.json"
-    created = False
+    require_access(contract_dir, tree=True)
+    with file_lock(_resolve_runtime_dir(workspace_root, git_info) / "init.lock", exclusive=True):
+        created = not cfg_path.is_file()
+        _configure(cfg_path, workspace_root, project_name, repositories)
+        cfg, _ = load_json_file(cfg_path)
+    runtime_dir = _resolve_runtime_dir(workspace_root, git_info)
+    return ProjectStore(workspace_root, contract_dir, runtime_dir, git_info, cfg), created
+
+
+def _configure(
+    cfg_path: Path, workspace_root: Path, project_name: Optional[str], repositories: Optional[Dict[str, str]],
+) -> None:
+    contract_dir = cfg_path.parent
     if cfg_path.is_file():
         cfg, _ = load_json_file(cfg_path)
         _validate_config(cfg, workspace_root)
@@ -288,37 +331,25 @@ def init_store(
         cfg = _default_config(raw_name, repositories)
         _validate_config(cfg, workspace_root)
         atomic_write_json(cfg_path, cfg)
-        created = True
 
     gitignore_path = contract_dir / ".gitignore"
     if not gitignore_path.is_file():
         atomic_write_bytes(gitignore_path, b"# Local runtime state never committed to Git\n/local/\n*.lock\n.pending-*\n")
 
-    runtime_dir = _resolve_runtime_dir(workspace_root, git_info)
-    runtime_dir.mkdir(parents=True, exist_ok=True)
-    (contract_dir / "tasks").mkdir(parents=True, exist_ok=True)
 
-    return (
-        ProjectStore(
-            workspace_root=workspace_root,
-            contract_dir=contract_dir,
-            runtime_dir=runtime_dir,
-            git_info=git_info,
-            config=cfg,
-        ),
-        created,
-    )
-
-
-def open_store(start_dir: Path, *, auto_discover_single_repo: bool = False) -> ProjectStore:
+def open_store(start_dir: Path, *, auto_discover_single_repo: bool = False, read_only: bool = False) -> ProjectStore:
     """Open an initialized ProjectStore, or optionally operate zero-config on a Git repo."""
+    require_access(start_dir)
     git_info = discover_git_info(start_dir)
-    contract_root = _find_contract_root(start_dir)
+    if git_info:
+        require_access(git_info.toplevel, tree=True)
+    contract_root = find_contract_root(start_dir)
 
     if contract_root is not None:
         workspace_root = contract_root
         if git_info is None or git_info.toplevel != workspace_root:
             git_info = discover_git_info(workspace_root)
+        require_access(workspace_root / ".devstatus", tree=True)
         cfg, _ = load_json_file(workspace_root / ".devstatus" / "config.json")
         _validate_config(cfg, workspace_root)
     elif auto_discover_single_repo and git_info is not None:
@@ -341,6 +372,7 @@ def open_store(start_dir: Path, *, auto_discover_single_repo: bool = False) -> P
         runtime_dir=runtime_dir,
         git_info=git_info,
         config=cfg,
+        read_only=read_only,
     )
 
 
@@ -381,6 +413,8 @@ def infer_task_id(store: ProjectStore, explicit_task: Optional[str] = None) -> s
         ]
         if len(matches) == 1:
             return matches[0]
+        if matches:
+            raise ValidationError("TASK_ID_REQUIRED", "Multiple task IDs match this branch. Select a task explicitly.")
         m = _BRANCH_TASK_RE.search(branch)
         if m and m.group("id").lower() in lower_map:
             return lower_map[m.group("id").lower()]

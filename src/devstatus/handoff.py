@@ -4,15 +4,17 @@ from __future__ import annotations
 import json
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .atomic import atomic_write_json, digest, load_json_file, safe_display
+from .atomic import atomic_write_json, digest, file_lock, load_json_file, safe_display
 from .errors import DevStatusError
 from .journal import TaskJournal
 from .models import HANDOFF_SCHEMA, TaskRecord, VerificationEval, WorktreeClaim
+from .evidence import material_pins, observations
+from .policy import limits_writes
 from .specs import inspect_specs
 from .store import ProjectStore
 from .tasks import get_claims, load_task, unmet_dependencies
 from .verify import evaluate_receipt
-from .workspace import capture_workspace, matches_task_scope
+from .workspace import capture_workspace, matches_task_scope, selected_repos
 
 HANDOFF_BUDGET_BYTES = 32768
 BRIEF_MAX_CHARS = 1500
@@ -71,26 +73,29 @@ def related_failures(store: ProjectStore, task: TaskRecord, *, limit: int = RELA
     fresh: Dict[str, Any] = {}
     for tid in others:
         # Key on directory state: adding, replacing, or removing event files changes a directory's mtime.
-        key = [
+        key = ["recall/2", store.task_file(tid).stat().st_mtime_ns, *[
             [d.stat().st_mtime_ns, sum(1 for _ in d.iterdir())] if d.is_dir() else None
             for d in (store.journal_dir(tid), store.journal_mirror_dir(tid))
-        ]
+        ]]
         entry = cache.get(tid)
         if isinstance(entry, dict) and entry.get("key") == key and isinstance(entry.get("failed"), list):
             failed = entry["failed"]
         else:
             try:
-                failed = TaskJournal(store, tid).show()["state"]["failed_attempts"]
+                other_state = TaskJournal(store, tid).show()["state"]
+                failed = other_state["failed_attempts"]
             except DevStatusError:
                 continue
-        fresh[tid] = {"key": key, "failed": failed}
+        if not any(row.get("until") for row in failed):
+            fresh[tid] = {"key": key, "failed": failed}
         for row in failed:
             matched = [p for p in row.get("paths") or [] if _in_scope(p)]
             if matched:
                 hits.append({**row, "task_id": tid, "matched_paths": matched[:5]})
-    if fresh != {k: cache.get(k) for k in fresh}:
+    if not store.read_only and fresh != cache:
         try:
-            atomic_write_json(cache_path, fresh, pretty=False, mode=0o600)
+            with file_lock(store.runtime_dir / "locks" / "recall.lock", exclusive=True):
+                atomic_write_json(cache_path, fresh, pretty=False, mode=0o600)
         except OSError:
             pass
     hits.sort(key=lambda h: str(h["at"]), reverse=True)
@@ -143,7 +148,7 @@ def _bound_handoff_events(packet: Dict[str, Any], budget: int = HANDOFF_BUDGET_B
         return _over_budget_packet(packet, events, budget)
 
     priority_ids = set(packet["journal_summary"]["pending"])
-    for group in ("limits", "decisions", "choices"):
+    for group in ("limits", "decisions", "choices", "checkpoints"):
         priority_ids.update(packet["journal_summary"][group].values())
     for f in packet["journal_summary"]["failed_attempts"]:
         priority_ids.add(f["id"])
@@ -239,31 +244,34 @@ def _derive_next_step(
             f"Required specification is unadopted, drifted, or has broken links. Ask owner to run `devstatus spec adopt -t {task.id} <file>`.",
         )
 
-    cmd_hint = task.verify_cmd or verification.command or "<test-cmd>"
-    if verification.verdict == "FAIL":
-        return (
-            ["read", "edit_in_scope", "verify", "log"],
-            f"Fix failing verification (`{cmd_hint}`) and re-run `devstatus verify -t {task.id} -- {cmd_hint}`.",
-        )
-    if verification.applicability in ("STALE", "UNSTABLE", "COMMAND_MISMATCH") or (
-        verification.verdict == "MISSING" and task.verify_cmd
-    ):
-        return (
-            ["read", "edit_in_scope", "verify", "log"],
-            latest_journal_next
-            or f"Verification is {verification.verdict}/{verification.applicability}. Run `devstatus verify -t {task.id} -- {cmd_hint}`.",
-        )
+    if verification.acceptance.get("coverage_required") and verification.acceptance.get("review") != "REVIEWED":
+        return (["read", "edit_in_scope", "log"],
+                f"Review coverage for the adopted requirements with `devstatus acceptance show {task.id}`.")
+    if verification.status != "VALID_PASS" and (task.verify_cmd or verification.receipt
+                                                or verification.acceptance.get("coverage_required")):
+        if not task.verify_cmd:
+            return (["read", "edit_in_scope", "log"], "Ask the owner to pin the verification command.")
+        failed = [k for k, v in verification.acceptance.get("items", {}).items() if v == "FAILED"]
+        if failed:
+            reason = "Fix failed checks " + ", ".join(failed[:3]) + "."
+        elif verification.verdict == "FAIL":
+            reason = "Fix the failing check."
+        elif verification.verdict == "MISSING":
+            reason = "The pinned check has not run."
+        else:
+            reason = f"Verification is {verification.verdict}/{verification.applicability}."
+        if latest_journal_next:
+            reason = f"{reason} Journal suggestion: {latest_journal_next}"
+        return (["read", "edit_in_scope", "verify", "log"], f"{reason} Run `devstatus verify {task.id}`.")
     if verification.verdict == "MISSING":
         return (
-            ["read", "edit_in_scope", "verify", "log", "close"],
-            latest_journal_next
-            or "No verification is configured and nothing has been tested. Add one with `devstatus verify -- <cmd>` "
-            "or close without verification.",
+            ["read", "edit_in_scope", "log", "close"],
+            latest_journal_next or "No verification is configured. Closing will record the work as unverified.",
         )
     return (
         ["read", "edit_in_scope", "verify", "log", "close"],
         latest_journal_next
-        or "Verification passed and matches current inputs. Ready for next edit or `devstatus task close`.",
+        or "Verification matches current inputs. Hand off the result or continue within scope.",
     )
 
 
@@ -284,6 +292,9 @@ def assemble_handoff(store: ProjectStore, task_id: str, *, bounded: bool = True)
     unmet_deps = unmet_dependencies(store, task)
 
     blockers: List[Dict[str, Any]] = []
+    materials = material_pins(store, task_id)
+    if any(item.get("withdrawn") for item in materials.values()):
+        blockers.append({"code": "MATERIAL_WITHDRAWN"})
     if task.control.state == "PAUSED":
         blockers.append({"code": "TASK_PAUSED", "reason": task.control.reason, "by": task.control.by})
     elif task.control.state == "CLOSED":
@@ -314,14 +325,31 @@ def assemble_handoff(store: ProjectStore, task_id: str, *, bounded: bool = True)
         j_state["latest_next_step"],
     )
 
+    if any(pin.get("withdrawn") for pin in materials.values()) and task.control.state == "ACTIVE":
+        allowed_actions, next_step = ["read"], "Stop and ask the owner to replace withdrawn material."
     by_id = {r["id"]: r for r in j_state["history"]}
+    def memory(eid: str) -> Dict[str, Any]:
+        row = by_id[eid]
+        return {k: row[k] for k in ("id", "n", "text", "origin", "evidence", "applicability") if k in row}
+
+    checkpoints = {obj: memory(eid) for obj, eid in j_state["checkpoints"].items()}
+    # Event applicability describes the workspace at the time. Only the receipt
+    # evaluation can answer whether a pinned verification still applies.
+    for record in reversed(j_state["history"]):
+        if record["kind"] == "CHECK" and record["origin"] == "TOOL":
+            record["workspace_applicability"] = record["applicability"]
+            if (verification.receipt and record.get("evidence") == "log:" + verification.receipt.get("log_file", "")
+                    and record["active"]):
+                record["applicability"] = verification.applicability
+                record["receipt_status"] = verification.status
+            break
     working_choices = {
-        obj: {"id": eid, "text": by_id[eid]["text"], "applicability": by_id[eid]["applicability"]}
+        obj: memory(eid)
         for obj, eid in j_state["choices"].items()
         if eid in by_id
     }
     working_decisions = {
-        obj: {"id": eid, "text": by_id[eid]["text"], "applicability": by_id[eid]["applicability"]}
+        obj: memory(eid)
         for obj, eid in j_state["decisions"].items()
         if eid in by_id
     }
@@ -331,6 +359,12 @@ def assemble_handoff(store: ProjectStore, task_id: str, *, bounded: bool = True)
         if eid in by_id
     }
 
+    write_limits = [entry["id"] for entry in active_limits.values() if limits_writes(entry["action"])]
+    if write_limits:
+        blockers.append({"code": "ACTIVE_LIMIT", "limits": write_limits})
+        if task.control.state == "ACTIVE" and "edit_in_scope" in allowed_actions:
+            allowed_actions, next_step = ["read"], "Respect the active write limit. Wait for the owner or its expiry."
+
     packet: Dict[str, Any] = {
         "schema": HANDOFF_SCHEMA,
         "project": store.project_name,
@@ -338,9 +372,12 @@ def assemble_handoff(store: ProjectStore, task_id: str, *, bounded: bool = True)
         "branch": store.current_branch,
         "task": {
             "id": task.id,
+            "round": j_state["round"],
             "title": task.title,
             "description": task.description,
             "scope": list(task.scope),
+            "verify_inputs": list(task.verify_inputs),
+            "repositories": selected_repos(store, task.scope, task.repositories),
             "depends_on": list(task.depends_on),
             "verify_cmd": task.verify_cmd,
         },
@@ -361,10 +398,13 @@ def assemble_handoff(store: ProjectStore, task_id: str, *, bounded: bool = True)
             if info["latest_draft"] is not None and info["current"] is None
         },
         "spec_issues": spec_view["issues"],
+        "materials": materials,
+        "deployments": {},
         "verification": verification.to_dict(include_receipt=False),
         "workspace": snapshot.to_summary_dict(),
         "working_notes": {
             "note": "Working choices/decisions below are agent/session notes and NEVER override adopted_specs.",
+            "checkpoints": checkpoints,
             "choices": working_choices,
             "decisions": working_decisions,
             "limits": active_limits,
@@ -374,6 +414,7 @@ def assemble_handoff(store: ProjectStore, task_id: str, *, bounded: bool = True)
             "head": journal_view["head"],
             "cursor": journal_view["cursor"],
             "choices": j_state["choices"],
+            "checkpoints": j_state["checkpoints"],
             "decisions": j_state["decisions"],
             "limits": j_state["limits"],
             "pending": j_state["pending"],
@@ -395,11 +436,33 @@ def assemble_handoff(store: ProjectStore, task_id: str, *, bounded: bool = True)
         "events": j_state["history"],
     }
 
+    # Budget the task and its evidence first. A large or damaged observation
+    # must never hide a pause, a decision or the next action.
     if bounded:
         packet = _bound_handoff_events(packet, budget=HANDOFF_BUDGET_BYTES)
+    try:
+        deployments = observations(store, task_id)
+        if bounded and deployments and _wire_len(packet) + _wire_len(deployments) + 256 > HANDOFF_BUDGET_BYTES:
+            packet["deployment_warning"] = "UNKNOWN. See the unbounded handoff for historical observations."
+        else:
+            packet["deployments"] = deployments
+    except (DevStatusError, OSError) as exc:
+        code = exc.code if isinstance(exc, DevStatusError) else "READ_ERROR"
+        packet["deployment_warning"] = f"UNKNOWN. Cannot read historical observations ({code})."
 
+    # Reserve room for the task identity and recovery directions. Never present
+    # an incomplete list of restrictions as permission to continue.
+    if bounded and len(_limit_text(packet)) > BRIEF_MAX_CHARS // 2:
+        packet.update(can_continue=False, allowed_actions=["read"], status="REVIEW_REQUIRED",
+                      next_step=f"Review `devstatus handoff {task_id} --unbounded` before acting.")
+        packet["blockers"].append({"code": "BRIEF_LIMITS_OVER_BUDGET"})
     packet["state_sha256"] = digest({k: v for k, v in packet.items() if k != "state_sha256"})
     return packet
+
+
+def _limit_text(packet: Dict[str, Any]) -> str:
+    limits = packet.get("working_notes", {}).get("limits") or {}
+    return safe_display("; ".join(f"{slot}: {info['text']}" for slot, info in sorted(limits.items())))
 
 
 def render_brief(packet: Dict[str, Any], *, max_chars: int = BRIEF_MAX_CHARS) -> str:
@@ -408,6 +471,10 @@ def render_brief(packet: Dict[str, Any], *, max_chars: int = BRIEF_MAX_CHARS) ->
     ctrl = packet.get("control") or {"state": task.get("state", "UNKNOWN"), "by": "?", "reason": ""}
     ver = packet.get("verification") or {"verdict": "UNKNOWN", "applicability": None, "stale_reasons": []}
     lines: List[str] = []
+
+    if any(b["code"] == "BRIEF_LIMITS_OVER_BUDGET" for b in packet.get("blockers", [])):
+        return (f"[DevStatus] Task {task['id']} | STOP — restrictions exceed brief budget.\n"
+                f"Task actions: read\nNext step: {packet['next_step']}")[:max_chars]
 
     branch_part = f" | Branch: {packet['branch']}" if packet.get("branch") else ""
     claim = packet.get("claim")
@@ -421,8 +488,13 @@ def render_brief(packet: Dict[str, Any], *, max_chars: int = BRIEF_MAX_CHARS) ->
         claim_part = f" | Claimed: {claim.get('owner', 'agent')} @ {where}"
 
     lines.append(
-        f"[DevStatus] Task {task['id']}: {safe_display(task['title'])} | State: {ctrl['state']}{branch_part}{claim_part}"
+        f"[DevStatus] Task {task['id']}: {safe_display(task['title'])} | State: {ctrl['state']} | Round: {task.get('round', 1)}{branch_part}{claim_part}"
     )
+
+    if task.get("description"):
+        lines.append("Goal: " + safe_display(task["description"][:160]))
+    if packet.get("allowed_actions"):
+        lines.append("Task actions: " + ", ".join(packet["allowed_actions"]) + " | Delivery: NOT_GRANTED")
 
     if ctrl["state"] != "ACTIVE":
         lines.append(f"Control note: {ctrl['state']} by {ctrl['by']} — {safe_display(ctrl['reason'])}")
@@ -447,13 +519,47 @@ def render_brief(packet: Dict[str, Any], *, max_chars: int = BRIEF_MAX_CHARS) ->
         if ver["stale_reasons"]:
             v_line += " — " + "; ".join(ver["stale_reasons"])
     lines.append(safe_display(v_line))
+    if ver.get("snapshot_warning"):
+        lines.append("Recovery warning: " + safe_display(ver["snapshot_warning"]))
+    gate = ver.get("acceptance", {})
+    if gate:
+        done = "COMPLETED" if ctrl["state"] == "CLOSED" else ctrl["state"]
+        test = ver["verdict"]
+        if "FAILED" in gate.get("items", {}).values():
+            test = "FAILED"
+        elif test == "PASS" and ver.get("status") != "VALID_PASS":
+            test = "STALE" if ver.get("applicability") != "COVERAGE_REQUIRED" else "INCOMPLETE"
+        count = f" ({gate['passed']}/{gate['required']})" if gate["required"] else ""
+        lines.append(f"Work: {done} | Test: {test} | Coverage review: {gate['review']} | "
+                     f"Acceptance: {gate['acceptance']}{count}")
 
-    if task.get("scope"):
-        lines.append("Allowed write scope: " + ", ".join(task["scope"]))
+    # Never let a path inventory crowd out a restriction, a decision or recovery advice.
+    scope = task.get("scope") or []
+    if scope:
+        view = ", ".join(scope)
+        if len(view) > 130:
+            view = f"{len(scope)} rules. Inspect `devstatus handoff {task['id']}` before editing."
+        lines.append("Task scope: " + safe_display(view))
+    elif task.get("repositories"):
+        lines.append("Task scope: all project files in " + ", ".join(task["repositories"]))
+    notes = packet.get("working_notes", {})
+    for label, group in (("Working decision", "decisions"), ("Checkpoint", "checkpoints"), ("Working choice", "choices")):
+        entries = notes.get(group, {})
+        for obj, item in sorted(entries.items(), key=lambda pair: pair[1].get("n", 0), reverse=True)[:3]:
+            origin = str(item.get("origin", "unknown"))
+            evidence = item.get("evidence")
+            source = f" [{safe_display(origin)}" + (f" · {safe_display(evidence[:80])}" if evidence else "") + "]"
+            detail = item["text"] if len(item["text"]) <= 160 else item["text"][:152] + "… (more)"
+            lines.append(f"{label} ({obj}): " + safe_display(detail) + source)
+        if len(entries) > 3:
+            lines.append(f"{len(entries) - 3} more {group} in `devstatus handoff {task['id']}`.")
+    for key, pin in packet.get("materials", {}).items():
+        lines.append(f"Material {key}: {pin.get('version', 'WITHDRAWN')}")
     limits = packet.get("working_notes", {}).get("limits") or {}
+    if not notes.get("checkpoints") and not notes.get("decisions") and not adopted and ctrl["state"] == "ACTIVE":
+        lines.append("No handoff notes yet. Save a gap with `devstatus log TEXT --next ACTION`.")
     if limits:
-        lim_str = "; ".join(f"{slot}: {info['text']}" for slot, info in sorted(limits.items()))
-        lines.append("Active limits: " + safe_display(lim_str))
+        lines.insert(1, "Active limits: " + _limit_text(packet))
 
     upcoming = packet.get("upcoming") or []
     if upcoming:
@@ -465,7 +571,7 @@ def render_brief(packet: Dict[str, Any], *, max_chars: int = BRIEF_MAX_CHARS) ->
 
     blockers = packet.get("blockers") or []
     if blockers:
-        lines.append("Blockers: " + ", ".join(b["code"] for b in blockers))
+        lines.insert(1, "Blockers: " + ", ".join(b["code"] for b in blockers))
         for b in blockers:
             if b.get("recheck"):
                 lines.append("Review with: " + " | ".join(b["recheck"]))
@@ -476,7 +582,7 @@ def render_brief(packet: Dict[str, Any], *, max_chars: int = BRIEF_MAX_CHARS) ->
             f"[{f['id']}] {safe_display(f['text'][:140])}" + (f" (x{f['count']})" if f.get("count", 1) > 1 else "")
             for f in failed[-2:]
         )
-        lines.append(f"Prior failed attempts (do not repeat): {avoid}")
+        lines.append(f"Prior failed attempts (check current conditions): {avoid}")
 
     related = packet.get("related_failures") or []
     if related:
@@ -490,12 +596,46 @@ def render_brief(packet: Dict[str, Any], *, max_chars: int = BRIEF_MAX_CHARS) ->
             + ", ".join(f"{c['id']} ({c['code']})" for c in conflicts[:3])
         )
 
-    lines.append("Next step: " + safe_display(str(packet.get("next_step", ""))))
+    next_line = "Next step: " + safe_display(str(packet.get("next_step", "")))
+    if packet.get("deployment_warning"):
+        lines.append("Deployment: " + packet["deployment_warning"])
+    for env, status in packet.get("deployments", {}).items():
+        last = status["last_observation"]
+        detail = f"last {last['version']} at {last['observed_at']} ({last['evidence']})" if last else "no observation"
+        lines.append(safe_display(f"Deployment {env}: UNKNOWN, {detail}"))
 
-    out = "\n".join(lines)
+    if task.get("scope") and task.get("verify_cmd"):
+        extra = ", ".join(task.get("verify_inputs", []))
+        lines.append("Verification inputs: scope + known configs/scripts" + (f" + {safe_display(extra[:90])}" if extra else "")
+                     + ". Other dependencies unassessed.")
+    out = "\n".join([*lines, next_line])
     if len(out) > max_chars:
-        out = out[: max_chars - 24].rstrip() + "\n...(run devstatus show)"
-    return out
+        inspect = f"devstatus handoff {task['id']}"
+        if len(lines[0]) > 260:
+            lines[0] = lines[0][:180] + f"… | State: {ctrl['state']}"
+        def priority(line: str) -> int:
+            for index, label in enumerate(("[DevStatus]", "Active limits:", "Blockers:", "Control note:", "Review with:",
+                                           "Task actions:", "Recovery warning:", "Work:", "Adopted specs:", "Goal:", "Task scope:",
+                                           "Verification:", "Working decision", "Checkpoint", "Prior failed", "Upcoming")):
+                if line.startswith(label):
+                    return index
+            return 20
+
+        keep: List[str] = []
+        recovery = next_line
+        if len(recovery) > min(400, max_chars // 3):
+            recovery = f"Next step: Read `{inspect}` for the full instruction."
+            if "verify" in packet.get("allowed_actions", []) and ver.get("status") != "VALID_PASS":
+                recovery += f" Run `devstatus verify {task['id']}` after addressing it."
+        suffix = f"More: `{inspect}`\n" + recovery
+        for line in sorted(lines, key=priority):
+            if len("\n".join([*keep, line, suffix])) <= max_chars:
+                keep.append(line)
+            elif priority(line) <= 4:
+                return (f"[DevStatus] Task {task['id']} | STOP — restrictions exceed brief budget.\n"
+                        f"Task actions: read\nNext step: Review `{inspect} --unbounded` before acting.")[:max_chars]
+        out = "\n".join([*keep, suffix])
+    return out[:max_chars]
 
 
 class AgentSlot:

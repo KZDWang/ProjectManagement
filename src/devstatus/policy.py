@@ -7,6 +7,7 @@ from the owner, and it makes such attempts visible.
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 from .errors import BlockedError
 
@@ -28,3 +29,33 @@ def require_human(operation: str) -> None:
             "Ask the owner to run it from their own terminal.",
             details={"operation": operation},
         )
+
+
+def permitted(path: Path, *, tree: bool = False) -> bool:
+    """Host supplies absolute project roots before launching any DevStatus process."""
+    target = path.resolve()
+    allow = os.environ.get("DEVSTATUS_ALLOW_ROOTS")
+    deny = os.environ.get("DEVSTATUS_DENY_ROOTS", "")
+    if allow is not None:
+        roots = [Path(x).resolve() for x in allow.split(os.pathsep) if Path(x).is_absolute()]
+        if not any(root == target or root in target.parents for root in roots):
+            return False
+    for name in deny.split(os.pathsep):
+        if not name:
+            continue
+        root = Path(name)
+        if not root.is_absolute():
+            return False
+        root = root.resolve()
+        if root == target or root in target.parents or (tree and target in root.parents):
+            return False
+    return True
+
+
+def require_access(path: Path, *, tree: bool = False) -> None:
+    if not permitted(path, tree=tree):
+        raise BlockedError("ACCESS_DENIED", "The host excluded this project. Confirm the allowed project before reading.")
+
+
+def limits_writes(action: str) -> bool:
+    return action in ("all", "write", "edit")

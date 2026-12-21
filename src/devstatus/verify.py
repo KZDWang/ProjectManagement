@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import secrets
 import shlex
 import signal
@@ -10,14 +9,17 @@ import subprocess
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
-from .atomic import atomic_write_bytes, atomic_write_json, file_lock, load_json_file, now_utc_iso, sha256_bytes
-from .errors import DevStatusError, ValidationError
+from .acceptance import coverage, reconcile
+from .atomic import digest, atomic_write_bytes, atomic_write_json, file_lock, load_json_file, now_utc_iso, sha256_bytes
+from .policy import running_in_agent_session
+from .errors import BlockedError, DevStatusError, ValidationError
 from .journal import TaskJournal
 from .models import TaskRecord, VerificationEval
-from .snapshots import record_green
+from .evidence import material_pins
+from .snapshots import green_warning, record_green
 from .specs import inspect_specs
 from .store import ProjectStore
-from .workspace import WorkspaceSnapshot, capture_workspace, changed_paths_in_scope, diff_against_manifest
+from .workspace import WorkspaceSnapshot, capture_workspace, changed_paths_in_scope, diff_against_manifest, verification_manifest
 
 RECEIPT_SCHEMA = "devstatus-receipt/3"
 _SHELL_META = frozenset(" |&;<>()$`\"'\\\n\t")
@@ -54,12 +56,7 @@ def commands_equivalent(actual_cmd: Any, required_cmd: Any) -> bool:
         return True
     a_tok = _canonical_cmd_tokens(actual_cmd)
     r_tok = _canonical_cmd_tokens(required_cmd)
-    if a_tok == r_tok:
-        return True
-    if len(a_tok) == len(r_tok) and len(a_tok) >= 1:
-        if Path(a_tok[0]).name == Path(r_tok[0]).name and a_tok[1:] == r_tok[1:]:
-            return True
-    return str(actual_cmd).strip() == str(required_cmd).strip()
+    return a_tok == r_tok
 
 
 def _resolve_command(task: TaskRecord, command: Sequence[str]) -> Tuple[List[str], bool]:
@@ -129,14 +126,15 @@ def _execute(
     )
     duration_ms = int((time.monotonic_ns() - start_ns) // 1_000_000)
     after = capture_workspace(store, scope_rules=task.scope or None, required_repos=task.repositories)
-    start_sha = before.task_input_sha256 if task.scope else before.workspace_sha256
-    end_sha = after.task_input_sha256 if task.scope else after.workspace_sha256
+    start_sha, _, missing_before = verification_manifest(store, task, before)
+    end_sha, files, missing_after = verification_manifest(store, task, after)
     return {
         "before": before,
         "after": after,
         "start_sha": start_sha,
         "end_sha": end_sha,
-        "unstable": start_sha != end_sha,
+        "unstable": start_sha != end_sha or missing_before != missing_after,
+        "files": files,
         "exit_code": exit_code,
         "output": combined_out,
         "tested_at": tested_at,
@@ -147,19 +145,47 @@ def _execute(
     }
 
 
-def _pin_last_green(store: ProjectStore, task: TaskRecord, end_sha: Optional[str]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    """Snapshot the passing tree; drop it if files changed while the snapshot was being written."""
-    try:
-        green = record_green(store, task)
+def _execute_plan(
+    store: ProjectStore, task: TaskRecord, cmd_list: List[str], use_shell: bool,
+    timeout: int, specs: Dict[str, Any],
+) -> Dict[str, Any]:
+    plan = coverage(store, task, specs)
+    materials = material_pins(store, task.id)
+    run = _execute(store, task, cmd_list, use_shell, timeout)
+    run["materials"] = materials
+    run["plan"] = plan["version"]
+    run["checks"] = []
+    if not plan["reviewed"] or run["unstable"] or run["exit_code"] or not commands_equivalent(run["display"], task.verify_cmd):
+        return run
+    for key, command in plan["checks"].items():
+        check = _execute(store, task, shlex.split(command), False, timeout)
+        run["checks"].append({"id": key, "input": check["start_sha"], "exit_code": check["exit_code"],
+                              "output_sha256": sha256_bytes(check["output"].encode())})
+        run["duration_ms"] += check["duration_ms"]
+        run["output"] += f"\n[{key}] exit {check['exit_code']}\n" + check["output"]
+        run["after"] = check["after"]
+        run["files"] = check["files"]
+        run["end_sha"] = check["end_sha"]
+        if check["unstable"] or run["start_sha"] != check["start_sha"]:
+            run["unstable"] = True
+            break
+    return run
+
+
+def _pin_last_green(
+    store: ProjectStore, task: TaskRecord, receipt: Dict[str, Any],
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    def stable() -> bool:
         recheck = capture_workspace(store, scope_rules=task.scope or None, required_repos=task.repositories)
+        specs = inspect_specs(store, task.id, required_purposes=list(task.required_specs))
+        return _assess(task, recheck, specs, receipt, store).status == "VALID_PASS"
+
+    try:
+        return record_green(store, task, stable), None
     except DevStatusError as exc:
         return None, exc.message
     except OSError as exc:
-        return None, str(exc)
-    recheck_sha = recheck.task_input_sha256 if task.scope else recheck.workspace_sha256
-    if recheck_sha != end_sha:
-        return None, "Files changed while the last-green snapshot was being written."
-    return green, None
+        return None, exc.strerror or str(exc) or type(exc).__name__
 
 
 def run_verification(
@@ -176,11 +202,13 @@ def run_verification(
     raw_task, _ = load_json_file(task_path)
     task = TaskRecord.from_dict(raw_task, expected_id=task_id)
     cmd_list, use_shell = _resolve_command(task, command)
+    if running_in_agent_session() and (not task.verify_cmd or (cmd_list, use_shell) != _resolve_command(task, [])):
+        raise BlockedError("VERIFY_NOT_AUTHORIZED", "The agent may only execute the task's pinned command.")
 
     verify_lock = store.runtime_dir / "locks" / f"verify-{task_id}.lock"
     with file_lock(verify_lock, exclusive=True):
         spec_view = inspect_specs(store, task_id, required_purposes=list(task.required_specs))
-        run = _execute(store, task, cmd_list, use_shell, timeout_seconds)
+        run = _execute_plan(store, task, cmd_list, use_shell, timeout_seconds, spec_view)
         after: WorkspaceSnapshot = run["after"]
         exit_code = run["exit_code"]
         combined_out = run["output"]
@@ -201,13 +229,12 @@ def run_verification(
             except DevStatusError:
                 prior = {}
         last_green = prior.get("last_green")
-        green_error: Optional[str] = None
-        if verdict == "PASS":
-            fresh_green, green_error = _pin_last_green(store, task, run["end_sha"])
-            last_green = fresh_green or last_green
-
+        green_error: Optional[str] = prior.get("green_error")
         receipt: Dict[str, Any] = {
             "schema": RECEIPT_SCHEMA,
+            "plan": run["plan"],
+            "materials": run["materials"],
+            "checks": run["checks"],
             "task_id": task_id,
             "verdict": verdict,
             "exit_code": exit_code,
@@ -223,33 +250,53 @@ def run_verification(
             "unstable": run["unstable"],
             "head_commits": {rid: info["head_sha"] for rid, info in after.repositories.items()},
             "spec_pins": spec_view["pins"],
-            "files": after.scoped_files if task.scope else after.all_files,
+            "files": run["files"],
+            "verify_inputs": list(task.verify_inputs),
             "log_sha256": sha256_bytes(log_bytes),
             "log_file": log_name,
             "failure_tail": _tail_lines(combined_out) if verdict != "PASS" else None,
             "last_green": last_green,
         }
+        final_specs = inspect_specs(store, task_id, required_purposes=list(task.required_specs))
+        if spec_view["issues"] or final_specs["issues"] or final_specs["pins"] != spec_view["pins"]:
+            receipt["spec_invalid"] = True
+        assessment = _assess(task, after, final_specs, receipt, store)
+        failed_checks = [key for key, value in assessment.acceptance["items"].items() if value == "FAILED"]
+        outcome = "PASS" if assessment.status == "VALID_PASS" else ("FAIL" if verdict == "FAIL" or failed_checks else "BLOCKED")
+        receipt["verification_outcome"] = outcome
+        if failed_checks:
+            receipt["failure_tail"] = _tail_lines("Failed required checks: " + ", ".join(failed_checks) + "\n" + combined_out)
+        if assessment.status == "VALID_PASS":
+            fresh_green, green_error = _pin_last_green(store, task, receipt)
+            receipt["last_green"] = fresh_green or last_green
         if green_error:
             receipt["green_error"] = green_error
+        if prior:
+            archive = store.task_dir(task_id) / "runs" / (digest(prior) + ".json")
+            if not archive.exists():
+                atomic_write_json(archive, prior)
         atomic_write_json(store.receipt_file(task_id), receipt, pretty=True)
 
         summary_text = (
-            f"Verified `{cmd_display}` -> {verdict} (exit {exit_code}, {run['duration_ms']}ms)"
+            f"Verified `{cmd_display}` -> {outcome} (base exit {exit_code}, {run['duration_ms']}ms)"
+            + (f" Failed checks: {', '.join(failed_checks)}." if failed_checks else "")
+            + (f" {assessment.applicability}." if outcome == "BLOCKED" else "")
             + ("; inputs mutated during run!" if run["unstable"] else "")
         )
         event: Dict[str, Any] = {
             "kind": "CHECK",
             "object": "task",
             "actor": "verifier",
-            "outcome": verdict,
+            "outcome": outcome,
             "text": summary_text,
-            "evidence": _tail_lines(combined_out, max_lines=12, max_chars=1024) if verdict != "PASS" else f"log:{log_name}",
+            "evidence": _tail_lines(combined_out, max_lines=12, max_chars=1024) if outcome == "FAIL" else f"log:{log_name}",
         }
-        if verdict != "PASS":
+        if outcome != "PASS":
             event["paths"] = changed_paths_in_scope(store, task)
         TaskJournal(store, task_id).append(event, origin="TOOL", workspace_sha256=after.workspace_sha256)
 
-        return evaluate_receipt(store, task, after, spec_view)
+        current = capture_workspace(store, scope_rules=task.scope or None, required_repos=task.repositories)
+        return evaluate_receipt(store, task, current, inspect_specs(store, task_id, required_purposes=list(task.required_specs)))
 
 
 def _replay_command(task: TaskRecord, receipt: Dict[str, Any]) -> Tuple[List[str], bool]:
@@ -296,6 +343,8 @@ def replay_receipt(
         ev = evaluate_receipt(store, task, snap, spec_view)
         report.update(receipt_status=ev.status, applicability=ev.applicability, reasons=list(ev.stale_reasons))
         report["ok"] = ev.status == "VALID_PASS"
+        if ev.snapshot_warning:
+            report["warnings"].append(ev.snapshot_warning)
         if not task.verify_cmd:
             note = "Task has no pinned verify_cmd, so the receipt's own command is re-run (set `--verify-cmd`)."
             if allow_unpinned:
@@ -309,15 +358,21 @@ def replay_receipt(
         cmd_list, use_shell = _replay_command(task, ev.receipt or {})
         verify_lock = store.runtime_dir / "locks" / f"verify-{task_id}.lock"
         with file_lock(verify_lock, exclusive=True):
-            rerun = _execute(store, task, cmd_list, use_shell, timeout_seconds)
+            rerun = _execute_plan(store, task, cmd_list, use_shell, timeout_seconds, spec_view)
     except DevStatusError as exc:
         report["ok"] = False
         report["reasons"].append(f"{exc.code}: {exc.message}")
         return report
 
-    rerun_ok = rerun["exit_code"] == 0 and not rerun["unstable"]
+    replay = dict(ev.receipt or {}, checks=rerun["checks"], plan=rerun["plan"])
+    specs_after = inspect_specs(store, task_id, required_purposes=list(task.required_specs))
+    rerun_ok = (
+        rerun["exit_code"] == 0 and not rerun["unstable"] and rerun["plan"] == (ev.receipt or {}).get("plan")
+        and _assess(task, rerun["after"], specs_after, replay, store).status == "VALID_PASS"
+    )
     report["rerun"] = {
         "command": rerun["display"],
+        "checks": rerun["checks"],
         "exit_code": rerun["exit_code"],
         "duration_ms": rerun["duration_ms"],
         "unstable": rerun["unstable"],
@@ -341,6 +396,7 @@ def evaluate_receipt(
     if not receipt_path.is_file():
         return VerificationEval(
             status="MISSING",
+            acceptance=reconcile(coverage(store, rec_task, spec_view), None, False),
             verdict="MISSING",
             applicability="NONE",
             exit_code=None,
@@ -352,10 +408,17 @@ def evaluate_receipt(
         )
 
     receipt, _ = load_json_file(receipt_path)
-    scope_mode = receipt.get("scope_mode", "workspace")
-    current_sha = snapshot.task_input_sha256 if (scope_mode == "task" and rec_task.scope) else snapshot.workspace_sha256
-    current_files = snapshot.scoped_files if (scope_mode == "task" and rec_task.scope) else snapshot.all_files
+    return _assess(rec_task, snapshot, spec_view, receipt, store)
 
+
+def _assess(
+    rec_task: TaskRecord,
+    snapshot: WorkspaceSnapshot,
+    spec_view: Dict[str, Any],
+    receipt: Dict[str, Any],
+    store: ProjectStore,
+) -> VerificationEval:
+    current_sha, current_files, missing = verification_manifest(store, rec_task, snapshot)
     stale_reasons: List[str] = []
     changed_files = diff_against_manifest(current_files, receipt.get("files", {}))
     rec_cmd = receipt.get("command")
@@ -366,6 +429,9 @@ def evaluate_receipt(
     elif rec_task.verify_cmd and not commands_equivalent(rec_cmd, rec_task.verify_cmd):
         applicability = "COMMAND_MISMATCH"
         stale_reasons.append(f"Command mismatch: receipt ran `{rec_cmd}`, task requires `{rec_task.verify_cmd}`.")
+    elif missing:
+        applicability = "STALE"
+        stale_reasons.append("Missing required verification inputs: " + ", ".join(missing))
     elif receipt.get("input_sha256") != current_sha:
         applicability = "STALE"
         touched = changed_files["modified"] + changed_files["added"] + changed_files["deleted"]
@@ -392,6 +458,24 @@ def evaluate_receipt(
             if applicability == "MATCH":
                 applicability = "STALE"
 
+    if receipt.get("spec_invalid") or spec_view.get("issues") or set(rec_task.required_specs) - set(current_pins):
+        stale_reasons.append("Required or adopted specifications are incomplete or changed during verification.")
+        if applicability == "MATCH":
+            applicability = "STALE"
+    if receipt.get("task_id") != rec_task.id or (receipt.get("verdict") == "PASS" and receipt.get("exit_code") != 0):
+        applicability = "INVALID"
+        stale_reasons.append("Receipt task or exit code is inconsistent.")
+
+    materials = material_pins(store, rec_task.id)
+    if receipt.get("materials", {}) != materials or any(m.get("withdrawn") for m in materials.values()):
+        applicability = "STALE"
+        stale_reasons.append("Adopted materials changed or were withdrawn.")
+    plan = coverage(store, rec_task, spec_view)
+    acceptance = reconcile(plan, receipt, applicability == "MATCH")
+    if (plan["required"] or receipt.get("plan")) and not acceptance["accepted"]:
+        stale_reasons.append("Coverage review or required checks are incomplete: " + str(acceptance["items"]))
+        if applicability == "MATCH":
+            applicability = "COVERAGE_REQUIRED"
     verdict = str(receipt.get("verdict", "UNKNOWN"))
     effective_status = (
         "VALID_PASS"
@@ -401,6 +485,7 @@ def evaluate_receipt(
 
     return VerificationEval(
         status=effective_status,
+        acceptance=acceptance,
         verdict=verdict,
         applicability=applicability,
         exit_code=receipt.get("exit_code"),
@@ -411,7 +496,42 @@ def evaluate_receipt(
         changed_files=changed_files,
         spec_changes=spec_changes,
         stale_reasons=stale_reasons,
+        snapshot_warning=green_warning(receipt),
         failure_tail=receipt.get("failure_tail"),
         log_file=str(store.logs_dir(rec_task.id) / receipt["log_file"]) if receipt.get("log_file") else None,
         receipt=receipt,
     )
+
+
+def retest_closed(store: ProjectStore, task: TaskRecord, timeout: int) -> Dict[str, Any]:
+    """Exercise an impacted feature on current code without rewriting its historical receipt."""
+    report: Dict[str, Any] = {"task_id": task.id, "ok": False, "receipt_status": "RETEST",
+                              "reasons": [], "warnings": [], "rerun": None}
+    try:
+        if not task.verify_cmd:
+            report["reasons"].append("Affected feature has no pinned check. Coverage is unknown.")
+            return report
+        specs = inspect_specs(store, task.id, required_purposes=list(task.required_specs))
+        plan = coverage(store, task, specs)
+        if specs["issues"] or (plan["required"] and not plan["reviewed"]):
+            report["reasons"].append("Specs or coverage review incomplete.")
+            return report
+        cmd, shell = _resolve_command(task, [])
+        before = capture_workspace(store)
+        with file_lock(store.runtime_dir / "locks" / f"verify-{task.id}.lock", exclusive=True):
+            run = _execute_plan(store, task, cmd, shell, timeout, specs)
+        after = inspect_specs(store, task.id, required_purposes=list(task.required_specs))
+        ok = (not run["exit_code"] and not run["unstable"] and not after["issues"] and after["pins"] == specs["pins"]
+              and not verification_manifest(store, task, run["after"])[2]
+              and run["materials"] == material_pins(store, task.id)
+              and not any(m.get("withdrawn") for m in run["materials"].values())
+              and coverage(store, task, after) == plan
+              and [r["id"] for r in run["checks"]] == list(plan["checks"])
+              and all(r["exit_code"] == 0 for r in run["checks"])
+              and before.workspace_sha256 == capture_workspace(store).workspace_sha256)
+        report.update(ok=ok, rerun={"command": run["display"], "exit_code": run["exit_code"], "checks": run["checks"]})
+        if not ok:
+            report["reasons"].append("Impacted check failed or inputs changed.")
+    except DevStatusError as exc:
+        report["reasons"].append(exc.message)
+    return report

@@ -289,12 +289,12 @@ class SharedJournalGreenAndHooksTests(unittest.TestCase):
         self.assertTrue(replay_receipt(self.store, "T-01")["ok"])
         self.assertIn("OK", self.cli("ci").stdout)
 
-        # A file outside the scope breaks the test: the receipt still matches, but the re-run catches it.
+        # A config dependency changes outside the write scope. Even offline checks must catch it.
         (self.repo / "config/flag.txt").write_text("off\n")
         rep = replay_receipt(self.store, "T-01")
-        self.assertEqual(rep["receipt_status"], "VALID_PASS")
+        self.assertEqual(rep["receipt_status"], "STALE_PASS")
         self.assertFalse(rep["ok"])
-        self.assertTrue(self.cli("ci", "--no-run").stdout.startswith("OK"))
+        self.cli("ci", "--no-run", expected=EXIT_BLOCKED)
         self.cli("ci", expected=EXIT_BLOCKED)
 
         # An in-scope edit after the receipt fails even without re-running.

@@ -8,10 +8,12 @@ import sys
 from typing import Any, Dict, Optional
 
 from . import EXIT_OK
+from .acceptance import history, needs_plan, revise
 from .atomic import load_json_file, safe_display
 from .cache import StateCache
 from .errors import BlockedError, ValidationError
-from .guard import check_stop_guard, check_task_writable, check_write_guard
+from .evidence import material_pins
+from .guard import check_read_guard, check_stop_guard, check_task_writable, check_write_guard
 from .handoff import assemble_handoff, related_failures, render_brief
 from .hosts import handle_claude_code_hook, install_hosts
 from .journal import TaskJournal
@@ -20,8 +22,8 @@ from .policy import require_human, running_in_agent_session
 from .snapshots import changes_since_green, diff_since_green, green_warning, rewind_to_green
 from .specs import inspect_specs, record_spec_decision
 from .store import ProjectStore, infer_task_id, init_store, open_store
-from .tasks import claim_task, create_task, list_tasks, load_task, release_task, set_task_control
-from .verify import replay_receipt, run_verification
+from .tasks import claim_task, create_task, list_tasks, load_task, release_task, set_task_control, set_verify
+from .verify import replay_receipt, retest_closed, run_verification
 from .workspace import capture_workspace, changed_paths_in_scope
 
 
@@ -44,6 +46,7 @@ def _resolve_optional_task(store: ProjectStore, explicit: Optional[str]) -> Opti
 # ---------------------------------------------------------------------------
 
 def cmd_init(args: argparse.Namespace, cwd: Path) -> int:
+    require_human("init")
     repos_map: Optional[Dict[str, str]] = None
     if args.repo:
         repos_map = {}
@@ -83,7 +86,7 @@ def cmd_init(args: argparse.Namespace, cwd: Path) -> int:
 
 
 def cmd_task(args: argparse.Namespace, cwd: Path) -> int:
-    store = open_store(cwd)
+    store = open_store(cwd, read_only=args.task_action in ("list", "show"))
     act = args.task_action
     if not act:
         raise ValidationError(
@@ -92,6 +95,12 @@ def cmd_task(args: argparse.Namespace, cwd: Path) -> int:
         )
 
     if act == "new":
+        require_human("task new")
+        if args.scope_from is not None:
+            from .impact import scope_from_commits
+            if not args.scope_from.strip():
+                raise ValidationError("MISSING_BASE", "Provide a reviewed Git base.")
+            args.scope = scope_from_commits(store, args.scope_from)
         task = create_task(
             store,
             args.task_id,
@@ -102,6 +111,7 @@ def cmd_task(args: argparse.Namespace, cwd: Path) -> int:
             depends_on=args.depends_on,
             required_specs=args.require_spec,
             verify_cmd=args.verify_cmd,
+            verify_inputs=args.verify_input,
         )
         claim = claim_task(store, args.task_id) if args.claim else None
         if args.json:
@@ -140,6 +150,13 @@ def cmd_task(args: argparse.Namespace, cwd: Path) -> int:
 
     tid = infer_task_id(store, getattr(args, "task_id", None))
 
+    if act == "set-verify":
+        require_human("task set-verify")
+        check_task_writable(store, tid, action="change verification")
+        updated = set_verify(store, tid, args.verify_cmd, args.verify_input)
+        print_json(updated.to_dict())
+        return EXIT_OK
+
     if act == "show":
         packet = assemble_handoff(store, tid)
         if args.json:
@@ -171,6 +188,10 @@ def cmd_task(args: argparse.Namespace, cwd: Path) -> int:
     target_state = {"pause": "PAUSED", "resume": "ACTIVE", "close": "CLOSED", "reopen": "ACTIVE"}[act]
     if act in ("resume", "reopen") or (act == "close" and getattr(args, "force", False)):
         require_human(f"task {act}" + (" --force" if act == "close" else ""))
+    if act in ("resume", "reopen"):
+        expected = "CLOSED" if act == "reopen" else "PAUSED"
+        if load_task(store, tid).control.state != expected:
+            raise BlockedError("WRONG_TRANSITION", f"Only a {expected} task can use {act}.")
     if act == "close" and load_task(store, tid).control.state == "PAUSED":
         # Closing would silently override the owner's pause (and drop the task from `devstatus ci`).
         require_human("task close (task is PAUSED)")
@@ -186,6 +207,21 @@ def cmd_task(args: argparse.Namespace, cwd: Path) -> int:
         print_json({"ok": True, "task": updated.to_dict()})
     else:
         print(f"Task {tid} -> {updated.control.state} ({safe_display(updated.control.reason)})")
+    return EXIT_OK
+
+
+def cmd_acceptance(args: argparse.Namespace, cwd: Path) -> int:
+    store = open_store(cwd)
+    task = load_task(store, args.task_id)
+    if args.action == "show":
+        packet = assemble_handoff(store, task.id)
+        print_json({"versions": history(store, task), "status": packet["verification"]["acceptance"]})
+    else:
+        check_task_writable(store, task.id, action="revise acceptance")
+        if not args.by:
+            raise ValidationError("MISSING_AUTHOR", "Identify the author or reviewer with --by.")
+        items = args.criterion if args.action == "define" else args.check
+        print_json(revise(store, task, args.action, args.by, items, args.test_file))
     return EXIT_OK
 
 
@@ -264,7 +300,9 @@ def cmd_log(args: argparse.Namespace, cwd: Path) -> int:
     outcome = args.outcome
     action: Optional[str] = None
 
-    if args.failed:
+    if args.resolved:
+        kind, args.ref = "RESOLVE", args.resolved
+    elif args.failed:
         kind, outcome, text = "ATTEMPT", outcome or "FAILED", args.failed
     elif args.choice:
         kind, text = "CHOOSE", args.choice
@@ -282,11 +320,12 @@ def cmd_log(args: argparse.Namespace, cwd: Path) -> int:
     if kind in ("ATTEMPT", "RESULT", "CHECK") and not paths:
         paths = changed_paths_in_scope(store, task)
 
-    snap = capture_workspace(store)
+    snap = capture_workspace(store, scope_rules=task.scope, required_repos=task.repositories)
     raw_item: Dict[str, Any] = {
         "kind": kind,
         "object": args.object,
         "actor": args.actor,
+        "round": args.round,
         "text": text,
         "ref": args.ref,
         "outcome": outcome,
@@ -321,6 +360,11 @@ def cmd_verify(args: argparse.Namespace, cwd: Path) -> int:
     store = open_store(cwd)
     raw_cmd = list(args.cmd or [])
     explicit_tid = args.task_id
+    # REMAINDER captures flags after a positional task. Never consume a command's own --json after "--".
+    if (explicit_tid is None and raw_cmd[1:2] == ["--json"] and (len(raw_cmd) == 2 or raw_cmd[2] == "--")
+            and raw_cmd[0] in store.list_task_ids()):
+        args.json = True
+        del raw_cmd[1]
     if "--" in raw_cmd:
         sep = raw_cmd.index("--")
         prefix_args = raw_cmd[:sep]
@@ -339,27 +383,42 @@ def cmd_verify(args: argparse.Namespace, cwd: Path) -> int:
         exec_cmd = raw_cmd
 
     tid = infer_task_id(store, explicit_tid)
+    if running_in_agent_session() or args.base:
+        check_task_writable(store, tid, action="verify")
     report = run_verification(store, tid, exec_cmd, timeout_seconds=args.timeout)
-    if args.json and report.verdict == "PASS":
-        print_json(report.to_dict())
+    registration = None
+    if report.status == "VALID_PASS" and args.base:
+        from .impact import register_changes
+        task = check_task_writable(store, tid, action="register changes")
+        registration = register_changes(store, task, args.base)
+    if args.json:
+        if report.status == "VALID_PASS":
+            data = report.to_dict()
+            if registration:
+                data["registration"] = registration
+            print_json(data)
     else:
         print(
-            f"Verify {tid}: {report.verdict} / {report.applicability} "
+            f"Verify {tid}: {(report.receipt or {}).get('verification_outcome', report.verdict)} / {report.applicability} "
             f"(exit {report.exit_code}, {report.duration_ms}ms) — `{report.command}`"
         )
+        if registration:
+            print(f"Registered {len(registration['paths'])} committed paths. Review and commit the task records for CI.")
+        if report.snapshot_warning:
+            print(f"Warning: {report.snapshot_warning} See receipt.json (green_error).")
         if report.failure_tail:
             print(report.failure_tail)
-    if report.verdict != "PASS":
+    if report.status != "VALID_PASS":
         raise BlockedError(
             "VERIFICATION_FAILED",
-            f"Verification failed for task '{tid}' (`{report.command}`, exit {report.exit_code}).",
+            f"Verification failed for task '{tid}' (`{report.command}`, exit {report.exit_code}, {report.applicability}).",
             details={"verdict": report.verdict, "applicability": report.applicability, "report": report.to_dict()},
         )
     return EXIT_OK
 
 
 def cmd_brief(args: argparse.Namespace, cwd: Path) -> int:
-    store = open_store(cwd)
+    store = open_store(cwd, read_only=True)
     tid = infer_task_id(store, args.task_id)
     packet = assemble_handoff(store, tid)
     if args.if_changed and args.if_changed == packet["state_sha256"]:
@@ -375,6 +434,7 @@ def cmd_brief(args: argparse.Namespace, cwd: Path) -> int:
                 "state_sha256": packet["state_sha256"],
                 "can_continue": packet["can_continue"],
                 "brief": capsule,
+                "snapshot_warning": packet.get("verification", {}).get("snapshot_warning"),
             }
         )
     else:
@@ -383,7 +443,7 @@ def cmd_brief(args: argparse.Namespace, cwd: Path) -> int:
 
 
 def cmd_handoff(args: argparse.Namespace, cwd: Path) -> int:
-    store = open_store(cwd)
+    store = open_store(cwd, read_only=True)
     tid = infer_task_id(store, args.task_id)
     packet = assemble_handoff(store, tid, bounded=not args.unbounded)
     if args.if_changed and args.if_changed == packet["state_sha256"]:
@@ -400,14 +460,19 @@ def cmd_guard(args: argparse.Namespace, cwd: Path) -> int:
     if args.cc_hook:
         return handle_claude_code_hook(cwd, sys.stdin.read(), as_json=args.json)
 
-    store = open_store(cwd)
+    store = open_store(cwd, read_only=True)
     tid = _resolve_optional_task(store, args.task_id) if args.task_id is None else infer_task_id(store, args.task_id)
     result: Dict[str, Any] = {"allowed": True, "task_id": tid}
+    if args.action:
+        from .guard import check_delivery
+        check_delivery(store, infer_task_id(store, tid), args.action)
+    if args.read:
+        result = check_read_guard(store, tid, args.read, base_dir=cwd)
     if args.write:
         result = check_write_guard(store, tid, args.write, base_dir=cwd)
     if args.stop:
         result = check_stop_guard(store, tid)
-    if not args.write and not args.stop and tid is not None:
+    if not args.read and not args.write and not args.stop and tid is not None:
         packet = assemble_handoff(store, tid)
         if not packet["can_continue"]:
             first = packet["blockers"][0]
@@ -417,6 +482,8 @@ def cmd_guard(args: argparse.Namespace, cwd: Path) -> int:
         print_json(result)
     else:
         print(f"ALLOW ({tid or 'unscoped'})")
+        if result.get("snapshot_warning"):
+            print(f"Warning: {result['snapshot_warning']}")
     return EXIT_OK
 
 
@@ -439,9 +506,10 @@ def cmd_search(args: argparse.Namespace, cwd: Path) -> int:
 
 
 def cmd_history(args: argparse.Namespace, cwd: Path) -> int:
-    store = open_store(cwd)
+    store = open_store(cwd, read_only=True)
     tid = infer_task_id(store, args.task_id)
-    snap = capture_workspace(store)
+    task = load_task(store, tid)
+    snap = capture_workspace(store, scope_rules=task.scope, required_repos=task.repositories)
     view = TaskJournal(store, tid).show(
         as_of=args.as_of,
         known_at=args.known_at,
@@ -490,12 +558,14 @@ def cmd_rewind(args: argparse.Namespace, cwd: Path) -> int:
     if args.yes:
         # Rewinding rewrites in-scope files, so it obeys the same pause/claim/limit rules as an edit.
         check_task_writable(store, tid, action="rewind")
+        for change in changes_since_green(store, task, receipt):
+            check_write_guard(store, tid, str(store.repositories[change["repo"]] / change["path"]))
     warning = green_warning(receipt)
     if warning:
         print(f"Warning: {warning}", file=sys.stderr)
     result = rewind_to_green(store, task, receipt, apply=args.yes)
     if args.json:
-        print_json({"ok": True, **result})
+        print_json({"ok": True, "warning": warning, **result})
         return EXIT_OK
     if not result["changes"]:
         print(f"Nothing to rewind: in-scope files already match the last green snapshot of {tid}.")
@@ -514,17 +584,44 @@ def cmd_rewind(args: argparse.Namespace, cwd: Path) -> int:
     return EXIT_OK
 
 
-def cmd_ci(args: argparse.Namespace, cwd: Path) -> int:
+def cmd_impact(args: argparse.Namespace, cwd: Path) -> int:
+    from .impact import audit_changes, register_changes, update_rules
+
     store = open_store(cwd)
+    if args.action == "show":
+        print_json(audit_changes(store, args.base))
+    elif args.action == "register":
+        task = check_task_writable(store, infer_task_id(store, args.task_id), action="register changes")
+        print_json(register_changes(store, task, args.base))
+    else:
+        print_json(update_rules(store, args.action, args.task_id, args.value, args.by, args.reason, args.base))
+    return EXIT_OK
+
+
+def cmd_ci(args: argparse.Namespace, cwd: Path) -> int:
+    from .impact import audit_changes, run_baseline
+
+    store = open_store(cwd)
+    if not args.no_run:
+        require_human("ci")
+    impact = audit_changes(store, args.base)
+    if impact["unregistered"]:
+        paths = ", ".join(safe_display(p) for p in impact["unregistered"][:8])
+        raise BlockedError("UNREGISTERED_CHANGE", f"CI checks committed code and task records. Review pending records or register the authorized diff "
+                           f"(verify --base REF TASK), then commit the records for CI: {paths}", details=impact)
+    if impact["missing_docs"]:
+        raise BlockedError("DOCUMENT_REQUIRED", "Update the required document or review the exception.", details=impact)
     if args.task_ids:
         target = [infer_task_id(store, t) for t in args.task_ids]
     else:
         target = []
         for tid in store.list_task_ids():
             task = load_task(store, tid)
-            if task.control.state == "CLOSED" and not args.all:
+            if task.control.state == "CLOSED" and not args.all and tid not in impact["completed"]:
                 continue
-            if task.verify_cmd or store.receipt_file(tid).is_file():
+            specs = inspect_specs(store, tid, required_purposes=list(task.required_specs))
+            if (task.verify_cmd or store.receipt_file(tid).is_file() or needs_plan(store, task, specs)
+                    or specs["issues"] or any(pin.get("withdrawn") for pin in material_pins(store, tid).values())):
                 target.append(tid)
     reports = [
         replay_receipt(
@@ -536,11 +633,20 @@ def cmd_ci(args: argparse.Namespace, cwd: Path) -> int:
         )
         for tid in target
     ]
+    if not args.no_run:
+        reports.extend(run_baseline(store, args.timeout))
+        for tid in impact["affected_closed"]:
+            if tid not in target:
+                reports.append(retest_closed(store, load_task(store, tid), args.timeout))
+    else:
+        impact["skipped"] = impact["baseline"] + impact["affected_closed"]
     failed = [r for r in reports if not r["ok"]]
     if args.json:
         if not failed:
-            print_json({"ok": True, "reports": reports})
+            print_json({"ok": True, "reports": reports, "impact": impact})
     else:
+        for gap in impact["unknown"]:
+            print("Impact: " + gap)
         if not reports:
             print("No tasks with verification gates to check.")
         for r in reports:
@@ -553,6 +659,6 @@ def cmd_ci(args: argparse.Namespace, cwd: Path) -> int:
         raise BlockedError(
             "CI_VERIFICATION_FAILED",
             f"{len(failed)} task receipt(s) are not reproducible on this checkout: {', '.join(r['task_id'] for r in failed)}.",
-            details={"failed": [r["task_id"] for r in failed], "reports": reports},
+            details={"failed": [r["task_id"] for r in failed], "reports": reports, "impact": impact},
         )
     return EXIT_OK

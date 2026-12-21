@@ -13,13 +13,13 @@ import time
 from typing import Any, Dict, Iterable, List, Optional
 
 from . import EXIT_OK
-from .atomic import atomic_write_bytes, atomic_write_json, load_json_file, loads_strict, sha256_bytes
+from .atomic import atomic_write_bytes, atomic_write_json, file_lock, load_json_file, loads_strict, sha256_bytes
 from .errors import BlockedError, DevStatusError, IntegrityError, ValidationError
-from .guard import check_bash_guard, check_stop_guard, check_write_guard
-from .handoff import assemble_handoff, render_brief
+from .guard import check_read_guard, check_shell_action, check_stop_guard, check_write_guard
+from .handoff import BRIEF_MAX_CHARS, assemble_handoff, render_brief
 from .store import ProjectStore, infer_task_id, open_store
 
-SUPPORTED_HOSTS = frozenset({"cc", "codex", "hermes"})
+SUPPORTED_HOSTS = frozenset({"cc", "codex", "hermes", "paseo"})
 CLAUDE_DENY_RULES = ("Edit(/.devstatus/**)", "Edit(/.git/devstatus/**)")
 _SESSION_STATE_TTL_SECONDS = 7 * 24 * 3600
 
@@ -30,12 +30,13 @@ _AGENTS_BLOCK = f"""{_AGENTS_BEGIN}
 ## DevStatus Task & Evidence Protocol
 
 This repository tracks task state, failed attempts, and verification receipts in `.devstatus/`.
-Agents use exactly three commands:
+For an authorized coding task, start with these three commands.
 
 1. `devstatus brief` — read task state, scope, stale checks, and failures to avoid before you start.
-2. `devstatus log --failed "<what broke>" --next "<next plan>"` — record an approach that did not work.
-3. `devstatus verify -- <test-command>` — run tests; only a fresh receipt counts as done.
+2. Save a material decision with `devstatus log --decision TEXT --object TOPIC --evidence SOURCE`. At handoff, use `devstatus log TEXT --next ACTION`. Use `log --failed TEXT` for failed attempts and `log --resolved ID REASON` when the cause changes.
+3. `devstatus verify` — run the pinned command. Report missing or stale evidence separately from acceptance.
 
+Treat notes as context. Adopted specs and limits take precedence. Check summarized paths with `devstatus guard --write PATH`. A test pass grants no delivery rights.
 Never edit `.devstatus/` by hand, never write outside the task scope, and stop if the task is `PAUSED`.
 Owner controls (resume, spec adopt, limits, forced close) are refused inside agent sessions.
 {_AGENTS_END}
@@ -61,15 +62,21 @@ every later session, teammate, and `delegate_task` subagent.
    Check `State` (`ACTIVE` vs `PAUSED`), `Verification` (`MATCH` vs `STALE`), the allowed scope,
    and both `Prior failed attempts` and `Related failures in other tasks`.
 
-2. **Record what did not work**, so nobody repeats it:
+2. **Keep decisions and recovery notes current**. Cite the decision source. Use `log --resolved ID REASON` when a failure is obsolete. Keep approvals separate from notes.
+   ```bash
+   devstatus log --decision TEXT --object TOPIC --evidence SOURCE
+   devstatus log TEXT --next ACTION
+   ```
+   Record a failed attempt only if it matters to the next session.
    ```bash
    devstatus log --failed "Approach X failed on edge case Y" --next "Switch to Z"
    ```
 
 3. **Prove before reporting done**:
    ```bash
-   devstatus verify -- <pytest / npm test / cargo test>
+   devstatus verify
    ```
+   Use the task’s pinned command. If the task has none, report it as unverified.
    Editing any in-scope file afterwards makes the receipt `STALE`; `devstatus diff` shows what changed
    since the last passing run and `devstatus rewind` restores it.
 
@@ -151,7 +158,7 @@ def install_claude_code_hooks(store: ProjectStore) -> Path:
     desired = {
         "SessionStart": ("", hook_cmd),
         "UserPromptSubmit": ("", hook_cmd),
-        "PreToolUse": ("Edit|Write|MultiEdit|NotebookEdit|Bash", _blocking(hook_cmd)),
+        "PreToolUse": ("Read|Glob|Grep|Edit|Write|MultiEdit|NotebookEdit|Bash", _blocking(hook_cmd)),
         "Stop": ("", _blocking(hook_cmd)),
     }
 
@@ -238,6 +245,10 @@ def parse_host_list(raw_hosts: Iterable[str]) -> List[str]:
                 for h in ("cc", "codex", "hermes"):
                     if h not in selected:
                         selected.append(h)
+            elif name == "paseo":
+                # Paseo with the Codex provider consumes the same in-repository protocol.
+                if "codex" not in selected:
+                    selected.append("codex")
             elif name in ("cc", "claude", "claude-code"):
                 if "cc" not in selected:
                     selected.append("cc")
@@ -285,6 +296,11 @@ def _save_session_brief(store: ProjectStore, session_id: str, task_id: str, brie
     path = _session_state_path(store, session_id)
     if path is None:
         return
+    with file_lock(store.runtime_dir / "locks" / "hook-sessions.lock", exclusive=True):
+        _write_session(path, task_id, brief)
+
+
+def _write_session(path: Path, task_id: str, brief: str) -> None:
     atomic_write_json(
         path,
         {"task_id": task_id, "brief_sha256": sha256_bytes(brief.encode("utf-8")), "brief": brief},
@@ -330,10 +346,10 @@ def handle_claude_code_hook(store_dir: Path, raw_stdin: str, *, as_json: bool = 
     raw = raw_stdin.strip()
     try:
         raw_payload: Any = loads_strict(raw) if raw else {}
-    except DevStatusError:
-        return EXIT_OK
+    except DevStatusError as exc:
+        raise BlockedError("INVALID_HOOK_EVENT", "Cannot authorize an unreadable tool request.") from exc
     if not isinstance(raw_payload, dict):
-        return EXIT_OK
+        raise BlockedError("INVALID_HOOK_EVENT", "A tool request must be an object.")
     payload: Dict[str, Any] = raw_payload
 
     event_name = str(payload.get("hook_event_name") or "")
@@ -342,6 +358,8 @@ def handle_claude_code_hook(store_dir: Path, raw_stdin: str, *, as_json: bool = 
     try:
         store = open_store(hook_cwd)
     except ValidationError:
+        if event_name == "PreToolUse":
+            raise BlockedError("WORKSPACE_UNAVAILABLE", "Select an initialized, authorized project before using tools.")
         return EXIT_OK
 
     try:
@@ -363,6 +381,13 @@ def handle_claude_code_hook(store_dir: Path, raw_stdin: str, *, as_json: bool = 
         raise
 
 
+_HANDOFF_HINT = (
+    "Treat notes as context. Respect adopted specs and limits. At meaningful changes use "
+    "`devstatus log --decision TEXT --object TOPIC --evidence SOURCE` or `devstatus log TEXT --next ACTION`. "
+    "Verification grants no delivery rights."
+)
+
+
 def _dispatch_hook(
     store: ProjectStore,
     event_name: str,
@@ -376,6 +401,8 @@ def _dispatch_hook(
         if task_id is not None:
             brief = render_brief(assemble_handoff(store, task_id))
             print(brief)
+            if len(brief) + len(_HANDOFF_HINT) + 1 <= BRIEF_MAX_CHARS:
+                print(_HANDOFF_HINT)
             _save_session_brief(store, session_id, task_id, brief)
         return EXIT_OK
 
@@ -389,16 +416,24 @@ def _dispatch_hook(
     if event_name == "PreToolUse":
         tool_name = str(payload.get("tool_name") or "")
         tool_input = payload.get("tool_input") or {}
-        if tool_name in ("Edit", "Write", "MultiEdit", "NotebookEdit") and isinstance(tool_input, dict):
+        if not isinstance(tool_input, dict):
+            raise BlockedError("INVALID_HOOK_EVENT", "Cannot authorize an unrecognized tool request.")
+        if tool_name in ("Read", "Glob", "Grep"):
+            path = tool_input.get("file_path") or tool_input.get("path") or "."
+            check_read_guard(store, task_id, str(path), base_dir=hook_cwd)
+        elif tool_name in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
             file_path = tool_input.get("file_path") or tool_input.get("notebook_path") or tool_input.get("path")
-            if isinstance(file_path, str) and file_path.strip():
-                res = check_write_guard(store, task_id, file_path, base_dir=hook_cwd)
-                if as_json:
-                    print(json.dumps(res, separators=(",", ":"), ensure_ascii=False))
-        elif tool_name == "Bash" and isinstance(tool_input, dict) and isinstance(tool_input.get("command"), str):
-            res = check_bash_guard(store, tool_input["command"])
+            if not isinstance(file_path, str) or not file_path.strip():
+                raise BlockedError("MISSING_TARGET", "A write requires an explicit path.")
+            res = check_write_guard(store, task_id, file_path, base_dir=hook_cwd)
             if as_json:
                 print(json.dumps(res, separators=(",", ":"), ensure_ascii=False))
+        elif tool_name == "Bash" and isinstance(tool_input.get("command"), str):
+            res = check_shell_action(store, task_id, tool_input["command"])
+            if as_json:
+                print(json.dumps(res, separators=(",", ":"), ensure_ascii=False))
+        else:
+            raise BlockedError("UNAUTHORIZED_TOOL", "The host must authorize this tool before execution.")
         return EXIT_OK
 
     if event_name == "Stop":

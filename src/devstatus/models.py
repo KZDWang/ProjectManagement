@@ -18,6 +18,7 @@ class TaskControl:
     reason: str
     by: str
     updated_at: str
+    reopened_at: Tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, raw: Dict[str, Any]) -> "TaskControl":
@@ -29,14 +30,16 @@ class TaskControl:
             reason=str(raw.get("reason", "")),
             by=str(raw.get("by", "owner")),
             updated_at=str(raw.get("updated_at", "")),
+            reopened_at=tuple(raw.get("reopened_at") or []),
         )
 
-    def to_dict(self) -> Dict[str, str]:
+    def to_dict(self) -> Dict[str, Any]:
         return {
             "state": self.state,
             "reason": self.reason,
             "by": self.by,
             "updated_at": self.updated_at,
+            "reopened_at": list(self.reopened_at),
         }
 
 
@@ -52,6 +55,7 @@ class TaskRecord:
     verify_cmd: Optional[str]
     control: TaskControl
     created_at: str
+    verify_inputs: Tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, raw: Dict[str, Any], *, expected_id: Optional[str] = None) -> "TaskRecord":
@@ -74,6 +78,7 @@ class TaskRecord:
             verify_cmd=str(v_cmd) if isinstance(v_cmd, str) and v_cmd.strip() else None,
             control=TaskControl.from_dict(raw.get("control") or {}),
             created_at=str(raw.get("created_at", "")),
+            verify_inputs=tuple(raw.get("verify_inputs") or ()),
         )
 
     def with_control(self, control: TaskControl) -> "TaskRecord":
@@ -88,6 +93,7 @@ class TaskRecord:
             verify_cmd=self.verify_cmd,
             control=control,
             created_at=self.created_at,
+            verify_inputs=self.verify_inputs,
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -103,6 +109,7 @@ class TaskRecord:
             "verify_cmd": self.verify_cmd,
             "control": self.control.to_dict(),
             "created_at": self.created_at,
+            **({"verify_inputs": list(self.verify_inputs)} if self.verify_inputs else {}),
         }
 
 
@@ -156,11 +163,14 @@ class VerificationEval:
     failure_tail: Optional[str] = None
     log_file: Optional[str] = None
     receipt: Optional[Dict[str, Any]] = None
+    acceptance: Dict[str, Any] = field(default_factory=dict)
+    snapshot_warning: Optional[str] = None
 
     def to_dict(self, *, include_receipt: bool = True) -> Dict[str, Any]:
         data: Dict[str, Any] = {
             "status": self.status,
             "verdict": self.verdict,
+            "acceptance": self.acceptance,
             "applicability": self.applicability,
             "exit_code": self.exit_code,
             "command": self.command,
@@ -170,6 +180,7 @@ class VerificationEval:
             "changed_files": self.changed_files,
             "spec_changes": list(self.spec_changes),
             "stale_reasons": list(self.stale_reasons),
+            "snapshot_warning": self.snapshot_warning,
             "failure_tail": self.failure_tail,
             "log_file": self.log_file,
         }

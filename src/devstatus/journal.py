@@ -20,7 +20,7 @@ from .atomic import (
     validate_sha256,
 )
 from .cache import StateCache
-from .errors import DevStatusError, IntegrityError, RetryableError, ValidationError
+from .errors import BlockedError, DevStatusError, IntegrityError, RetryableError, ValidationError
 from .git_ops import git_blob_sha1, head_tree_blobs
 from .journal_replay import (
     EVENT_KINDS,
@@ -34,7 +34,7 @@ from .journal_replay import (
     _finalize_view,
     validate_event_item,
 )
-from .store import ProjectStore
+from .store import ProjectStore, resolve_effective_control
 
 __all__ = ["EVENT_KINDS", "JOURNAL_SCHEMA", "MAX_EVENT_PATHS", "ORIGINS", "SNAPSHOT_INTERVAL", "TaskJournal", "validate_event_item"]
 
@@ -73,7 +73,7 @@ class TaskJournal:
         self.task_id = validate_id(task_id, "task_id")
         self.folder = store.journal_dir(self.task_id)
         self.mirror = store.journal_mirror_dir(self.task_id)
-        self.writer = store.journal_writer_id
+        self.writer = "" if store.read_only else store.journal_writer_id
         self.snapshot_path = store.journal_cache_dir(self.task_id) / "snapshot.json"
         self.lock_path = store.runtime_dir / "locks" / f"journal-{self.task_id}.lock"
         self.legacy_events_path = store.legacy_journal_dir(self.task_id) / "events.jsonl"
@@ -130,6 +130,10 @@ class TaskJournal:
                     warnings.append({"id": ev_id, "code": "UNCOMMITTED_OWNER_EVENT_IGNORED"})
                     continue
             merged[ev_id] = env
+        if self.store.read_only and self.legacy_events_path.is_file():
+            for legacy in self._legacy_events():
+                raw_legacy = _event_bytes(legacy)
+                merged.setdefault(legacy["item"]["id"], {**legacy, "sha256": sha256_bytes(raw_legacy.rstrip(b"\n"))})
         branch = self.store.current_branch
         for ev_id in [k for k, e in merged.items() if k not in self._checkout_ids() and _branch_specific(e, branch)]:
             # Working choices/decisions from another branch (possibly deleted) stay local and are not applied.
@@ -202,6 +206,12 @@ class TaskJournal:
         """Convert a pre-0.3 machine-local events.jsonl into per-event files. Idempotent if interrupted."""
         if not self.legacy_events_path.is_file():
             return
+        for env in self._legacy_events():
+            self._write_event(env)
+        self.legacy_events_path.rename(self.legacy_events_path.with_name("events.jsonl.migrated"))
+
+    def _legacy_events(self) -> List[Dict[str, Any]]:
+        events: List[Dict[str, Any]] = []
         raw_lines = [ln for ln in self.legacy_events_path.read_bytes().splitlines() if ln.strip()]
         prev_hlc = -1
         for idx, raw_line in enumerate(raw_lines, 1):
@@ -220,8 +230,8 @@ class TaskJournal:
                 "workspace_sha256": old.get("workspace_sha256"),
                 "item": validate_event_item(old["item"]),
             }
-            self._write_event(env)
-        self.legacy_events_path.rename(self.legacy_events_path.with_name("events.jsonl.migrated"))
+            events.append(env)
+        return events
 
     # -- replay ----------------------------------------------------------------------------
 
@@ -241,6 +251,11 @@ class TaskJournal:
         when_key = parse_timestamp(as_of or now)
         known_key = parse_timestamp(known_at) if known_at else None
 
+        path = self.store.task_file(self.task_id)
+        ctrl = load_json_file(path)[0]["control"] if path.is_file() else {}
+        control = resolve_effective_control(self.store, self.task_id, ctrl)
+        rounds = [t for t in control.get("reopened_at", []) if parse_timestamp(t) <= when_key
+                  and (known_key is None or parse_timestamp(t) <= known_key)]
         acc = _empty_accumulator()
         start_idx = 0
 
@@ -253,6 +268,7 @@ class TaskJournal:
                     and 0 < s_count <= len(events)
                     and snap.get("prefix_digest") == self._prefix_digest(events, s_count)
                     and not snap.get("has_scheduled", False)
+                    and snap.get("rounds") == rounds
                     and isinstance(snap.get("accumulator"), dict)
                 ):
                     acc = copy.deepcopy(snap["accumulator"])
@@ -262,6 +278,7 @@ class TaskJournal:
                 acc = _empty_accumulator()
                 start_idx = 0
 
+        acc["rounds"] = rounds
         for ev in events[start_idx:]:
             try:
                 _apply_event_to_acc(acc, ev, when_key=when_key, known_key=known_key)
@@ -280,6 +297,7 @@ class TaskJournal:
 
     def _compute_cursor(self, head: Optional[str], state: Dict[str, Any]) -> str:
         stable_projection = {
+            "round": state["round"],
             "choices": state["choices"],
             "decisions": state["decisions"],
             "limits": state["limits"],
@@ -314,11 +332,11 @@ class TaskJournal:
         known_at: Optional[str] = None,
         current_workspace_sha256: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if self.legacy_events_path.is_file():
+        if not self.store.read_only and self.legacy_events_path.is_file():
             with file_lock(self.lock_path, exclusive=True):
                 self._migrate_legacy_journal()
 
-        with file_lock(self.lock_path, exclusive=False):
+        with file_lock(self.lock_path, exclusive=False, read_only=self.store.read_only):
             events, warnings = self._read_verified_events()
             state, _ = self._replay_with_snapshot(
                 events,
@@ -327,7 +345,7 @@ class TaskJournal:
                 current_workspace_sha256=current_workspace_sha256,
             )
 
-        if events and as_of is None and known_at is None:
+        if events and not self.store.read_only and as_of is None and known_at is None:
             with StateCache(self.store.cache_db) as cache:
                 cache.sync_journal_events(self.task_id, events)
 
@@ -343,6 +361,8 @@ class TaskJournal:
         force_snapshot: bool = False,
     ) -> Dict[str, Any]:
         """Validate and append one event file; an optional cursor enforces optimistic concurrency."""
+        if self.store.read_only:
+            raise BlockedError("READ_ONLY", "A read-only handoff cannot write events.")
         if origin not in ORIGINS:
             raise ValidationError("INVALID_ORIGIN", f"Origin must be one of {sorted(ORIGINS)}.")
         if workspace_sha256 is not None:
@@ -406,6 +426,7 @@ class TaskJournal:
                         "prefix_digest": self._prefix_digest(events, len(events)),
                         "has_scheduled": bool(trial_acc["scheduled"] or trial_acc.get("has_future")),
                         "accumulator": trial_acc,
+                        "rounds": trial_acc["rounds"],
                     },
                     pretty=False,
                     mode=0o600,

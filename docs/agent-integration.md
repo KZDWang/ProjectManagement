@@ -1,23 +1,29 @@
 # Agent Integration
 
-DevStatus uses an **Inversion-of-Control (IoC)** design tailored for prompt-cache stability and deterministic enforcement across Claude Code, OpenAI Codex, and Hermes Agent.
+Provide the authorized project roots before starting any host. Use `devstatus brief` at session start and after reconnecting. Record decisions with a topic, rationale and source. Save one checkpoint with an actionable next step when handing off. Working notes carry provenance and never authorize operations. Read the full handoff before acting on a shortened scope.
 
-## Three-Tier Context Budget
+On a read-only checkout, `brief`, `status`, `handoff`, `history`, `task show` and direct guard checks read the committed records and any existing local controls. They hash files in memory and leave the runtime directory untouched. A new machine sees only records shared through Git. Host session hooks that remember the last injected prompt need local runtime storage.
 
-1. **Tier 0 — Invariant Protocol (`AGENTS.md`)**: 12 static lines with zero timestamps so prefix KV prompt caches remain 100% intact across turns.
-2. **Tier 1 — 400-Token Capsule (`devstatus brief`)**: Hard-capped at 1,500 characters. Injected on `SessionStart` (including `--resume` and post-`/clear`) or polled with `--if-changed <state_sha256>`.
-3. **Tier 2 — On-Demand Detail (`devstatus handoff` / `devstatus search`)**: Bounded to 32 KiB (preserving failed attempts, pending runs, and limits while truncating old notes), backed by local SQLite FTS5 keyword search.
+## Context budget
+
+The startup brief has a 1,500-character limit. Long path lists collapse to a count. When restrictions cannot fit safely, the brief instructs the reader to stop and retrieve the unbounded handoff. The ordinary JSON handoff budgets 32 KiB for the current state and selected history. Use `history` for older events and `brief --if-changed STATE_HASH` when polling.
+
+## Paseo with a Codex provider
+
+`devstatus init --host paseo` installs the same in-repository AGENTS.md instructions as `--host codex`. Select the working directory on the machine that executes file operations. After reconnecting, confirm the same task and working tree before resuming. The instructions do not install a daemon, modify remote connections or enforce a sandbox. Set `DEVSTATUS_AGENT=1` in the provider's command environment. Claude Code can consume the same task through its startup hook, and Hermes can follow its skill. A harness can call `devstatus guard --action merge` to see why task verification alone cannot authorize delivery.
 
 ## Claude Code Lifecycle Hooks
+
+On an authorized task the agent can use `devstatus brief`, `devstatus log --failed "…" --next "…"` and `devstatus verify`. The last command runs the pinned check without requesting a new approval. Use `devstatus acceptance show TASK_ID` to inspect the checklist. The selected task also accepts `devstatus acceptance plan TASK_ID --by NAME --check ID=COMMAND` and optional `--test-file` arguments. Planning cannot approve a review or run the proposed command.
 
 `devstatus init --host cc` writes four handlers into `.claude/settings.json`:
 
 - **`SessionStart`**: Runs `devstatus guard --cc-hook` -> prints `devstatus brief` to `stdout` so Claude receives verified task facts immediately. This also fires after compaction (`source: "compact"`), so the facts survive a lossy summary.
 - **`UserPromptSubmit`**: Prints nothing unless the brief changed since this session last saw it; then prints only the changed lines (for example `Verification: PASS / STALE`). State per session lives in `<git-common-dir>/devstatus/hook-sessions/`.
-- **`PreToolUse` (`Edit|Write|MultiEdit|NotebookEdit|Bash`)**: Runs `devstatus guard --cc-hook`. For `Bash`, it blocks commands that write `.devstatus/`, `<git-common-dir>/devstatus/`, or `.claude/settings*.json` (including after `cd` into them, and git subcommands such as `checkout`/`restore`/`rm` on those paths), and commands that change `CLAUDECODE`/`DEVSTATUS_AGENT`. Reads and other `git`/`devstatus` invocations are allowed. This is best effort; `devstatus ci` is the real check. For file tools it reads `tool_input.file_path` and exits with code **`2`** (`EXIT_BLOCKED`) if:
-  - The task is `PAUSED` or `CLOSED`
+- **PreToolUse** guards reads and writes using a selected task. The host supplies [allowed and excluded roots](release-checks.md) before any inspection. The Bash hook permits bounded DevStatus queries, logging and pinned verification. Other shell operations need explicit authorization through the host. File tools are blocked when any of these conditions holds.
+  - A write targets a `PAUSED` or `CLOSED` task, or no task is selected
   - Another live `git worktree` holds the claim on the task
-  - The target file falls outside the task's `scope`
+  - The write falls outside the task scope or the read targets a different repository
   - The agent attempts to directly edit `receipt.json` or `decisions.jsonl`
 - **`Stop`**: Runs `devstatus guard --cc-hook` -> blocks premature turn completion with exit code **`2`** if verification is `STALE` or `FAILED`, instructing Claude to run `devstatus verify` first.
 

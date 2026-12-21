@@ -1,9 +1,11 @@
 """Task lifecycle management and cross-worktree atomic claims."""
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+from .acceptance import needs_plan
 from .atomic import (
     atomic_write_json,
     file_lock,
@@ -15,10 +17,12 @@ from .atomic import (
 )
 from .errors import BlockedError, ValidationError
 from .models import CLAIMS_SCHEMA, CONTROL_STATES, TaskControl, TaskRecord, WorktreeClaim
+from .evidence import material_pins
+from .policy import require_human, running_in_agent_session
 from .specs import inspect_specs
 from .store import ProjectStore, resolve_effective_control, write_shared_control
 from .verify import evaluate_receipt
-from .workspace import capture_workspace, normalize_scope_pattern
+from .workspace import capture_workspace, normalize_scope_pattern, selected_repos
 
 
 def _task_lock(store: ProjectStore, task_id: str) -> Path:
@@ -48,6 +52,7 @@ def create_task(
     depends_on: Optional[Sequence[str]] = None,
     required_specs: Optional[Sequence[str]] = None,
     verify_cmd: Optional[str] = None,
+    verify_inputs: Optional[Sequence[str]] = None,
 ) -> TaskRecord:
     validate_id(task_id, "task_id")
     if not visible_text(title) or has_bidi_override(title):
@@ -71,6 +76,10 @@ def create_task(
             raise ValidationError("UNKNOWN_REPO_IN_SCOPE", f"Unknown repo '{r_id}' in scope pattern '{pat}'.")
         clean_scope.append(pat.strip())
 
+    if clean_scope:
+        selected = selected_repos(store, clean_scope, req_repos)
+        if len(repos_cfg) > 1:
+            req_repos = tuple(selected)
     deps = tuple(sorted({validate_id(d, "depends_on") for d in (depends_on or []) if d != task_id}))
     specs_req = tuple(sorted({validate_id(s, "purpose") for s in (required_specs or [])}))
 
@@ -92,10 +101,37 @@ def create_task(
             verify_cmd=verify_cmd.strip() if verify_cmd and verify_cmd.strip() else None,
             control=control,
             created_at=now,
+            verify_inputs=_input_rules(store, clean_scope, req_repos, verify_inputs),
         )
         atomic_write_json(task_path, record.to_dict(), pretty=True)
         write_shared_control(store, task_id, control.to_dict())
         return record
+
+
+def _input_rules(
+    store: ProjectStore, scope: Sequence[str], repos: Optional[Sequence[str]], values: Optional[Sequence[str]],
+) -> Tuple[str, ...]:
+    selected = selected_repos(store, scope, repos)
+    default = "default" if "default" in store.repositories else sorted(store.repositories)[0]
+    for rule in values or ():
+        rid, path = normalize_scope_pattern(rule, default, store.repositories)
+        if (rid != "*" and rid not in selected) or {".git", ".devstatus"}.intersection(Path(path).parts):
+            raise ValidationError("INVALID_VERIFY_INPUT", "Use an input inside the task repositories.")
+    return tuple(sorted({v.strip() for v in values or ()}))
+
+
+def set_verify(
+    store: ProjectStore, task_id: str, command: str, inputs: Optional[Sequence[str]] = None,
+) -> TaskRecord:
+    if not visible_text(command):
+        raise ValidationError("EMPTY_COMMAND", "Provide a base verification command.")
+    with file_lock(_task_lock(store, task_id), exclusive=True):
+        with file_lock(store.runtime_dir / "locks" / f"verify-{task_id}.lock", exclusive=True):
+            current = load_task(store, task_id)
+            rules = current.verify_inputs if inputs is None else _input_rules(store, current.scope, current.repositories, inputs)
+            task = replace(current, verify_cmd=command.strip(), verify_inputs=rules)
+            atomic_write_json(store.task_file(task_id), task.to_dict())
+            return task
 
 
 def set_task_control(
@@ -114,7 +150,19 @@ def set_task_control(
 
     with file_lock(_task_lock(store, task_id), exclusive=True):
         task = load_task(store, task_id)
+        # Check the live pause under the same lock as the control write.
+        if running_in_agent_session():
+            by = "agent"
+            if state == "ACTIVE" or force or (state == "CLOSED" and task.control.state == "PAUSED"):
+                require_human("task control override")
+        if state == "PAUSED" and task.control.state == "CLOSED":
+            raise BlockedError("TASK_CLOSED", "Reopen a closed task before changing its control state.")
+        if state == "CLOSED" and task.control.state == "CLOSED":
+            return task
         if state == "CLOSED" and not force:
+            claim = get_claims(store).get(task_id)
+            if claim and claim.worktree != store.worktree_id:
+                raise BlockedError("CLAIMED_BY_OTHER_WORKTREE", "Only the claiming worktree can close this task.")
             unmet = unmet_dependencies(store, task)
             if unmet:
                 names = ", ".join(f"{u['task_id']} ({u['state']})" for u in unmet)
@@ -136,10 +184,13 @@ def set_task_control(
                     f"Cannot close '{task_id}': required specifications are missing or drifted.",
                     details={"spec_issues": spec_view["issues"]},
                 )
-            if not task.verify_cmd and ver.verdict == "MISSING":
+            if any(pin.get("withdrawn") for pin in material_pins(store, task_id).values()):
+                raise BlockedError("MATERIAL_WITHDRAWN", "Select a valid replacement material before closing.")
+            gate = bool(task.verify_cmd or needs_plan(store, task, spec_view))
+            if not gate and ver.verdict == "MISSING":
                 # Allowed, but the record must not read as if the work was verified.
                 reason = reason.strip() + " [closed without verification]"
-            if (task.verify_cmd or ver.verdict != "MISSING") and ver.status != "VALID_PASS":
+            if (gate or ver.verdict != "MISSING") and ver.status != "VALID_PASS":
                 raise BlockedError(
                     "CLOSE_VERIFICATION_REQUIRED",
                     f"Cannot close '{task_id}': verification is {ver.verdict}/{ver.applicability}. "
@@ -147,18 +198,23 @@ def set_task_control(
                     details={"stale_reasons": ver.stale_reasons},
                 )
 
+        stamp = now_utc_iso()
+        rounds = task.control.reopened_at
+        if task.control.state == "CLOSED" and state == "ACTIVE":
+            rounds += (stamp,)
         new_ctrl = TaskControl(
             state=state,
             reason=reason.strip(),
             by=validate_id(by, "by"),
-            updated_at=now_utc_iso(),
+            updated_at=stamp,
+            reopened_at=rounds,
         )
         updated = task.with_control(new_ctrl)
         atomic_write_json(store.task_file(task_id), updated.to_dict(), pretty=True)
         write_shared_control(store, task_id, new_ctrl.to_dict())
 
-    if state == "CLOSED":
-        release_task(store, task_id, force=True)
+        if state == "CLOSED":
+            release_task(store, task_id, force=force)
     return updated
 
 
@@ -254,7 +310,7 @@ def scopes_potentially_overlap(
 def get_claims(store: ProjectStore) -> Dict[str, WorktreeClaim]:
     if not store.claims_file.is_file():
         return {}
-    with file_lock(store.claims_lock, exclusive=False):
+    with file_lock(store.claims_lock, exclusive=False, read_only=store.read_only):
         return _load_clean_claims(store)
 
 
@@ -265,18 +321,18 @@ def claim_task(
     owner: str = "agent",
     force: bool = False,
 ) -> WorktreeClaim:
-    task = load_task(store, task_id)
-    if task.control.state != "ACTIVE" and not force:
-        raise BlockedError(
-            f"TASK_{task.control.state}",
-            f"Cannot claim task '{task_id}' while it is {task.control.state} ({task.control.reason}).",
-        )
-
-    validate_id(owner, "owner")
-    wt = store.worktree_id
-    known_repos = list(store.repositories.keys())
-
-    with file_lock(store.claims_lock, exclusive=True):
+    validate_id(task_id, "task_id")
+    # Match control transitions' lock order, so a close cannot race a new claim.
+    with file_lock(_task_lock(store, task_id), exclusive=True), file_lock(store.claims_lock, exclusive=True):
+        task = load_task(store, task_id)
+        if task.control.state != "ACTIVE" and not force:
+            raise BlockedError(
+                f"TASK_{task.control.state}",
+                f"Cannot claim task '{task_id}' while it is {task.control.state} ({task.control.reason}).",
+            )
+        validate_id(owner, "owner")
+        wt = store.worktree_id
+        known_repos = list(store.repositories.keys())
         claims = _load_clean_claims(store)
         existing = claims.get(task_id)
         if existing and existing.worktree != wt and not force:
@@ -341,7 +397,9 @@ def list_tasks(store: ProjectStore) -> List[Dict[str, Any]]:
         if receipt_path.is_file():
             try:
                 r_doc, _ = load_json_file(receipt_path)
-                verdict = str(r_doc.get("verdict", "UNKNOWN"))
+                verdict = str(r_doc.get("verification_outcome", r_doc.get("verdict", "UNKNOWN")))
+                if any(c.get("exit_code") != 0 for c in r_doc.get("checks", [])):
+                    verdict = "FAIL"
             except Exception:
                 verdict = "CORRUPTED"
         claim = claims.get(tid)

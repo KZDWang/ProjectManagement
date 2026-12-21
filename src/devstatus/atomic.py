@@ -14,7 +14,7 @@ import stat
 import unicodedata
 from typing import Any, Dict, Iterator, List, Tuple, Union
 
-from .errors import IntegrityError, ValidationError
+from .errors import IntegrityError, RetryableError, ValidationError
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -79,7 +79,10 @@ def parse_timestamp(value: str) -> Tuple[dt.datetime, str]:
             f"Invalid timestamp '{value}': expected YYYY-MM-DDTHH:MM:SS[.fff]Z or +/-HH:MM.",
         )
     whole, digits, zone = match.groups()
-    instant = dt.datetime.fromisoformat(whole + ("+00:00" if zone == "Z" else zone)).astimezone(dt.timezone.utc)
+    try:
+        instant = dt.datetime.fromisoformat(whole + ("+00:00" if zone == "Z" else zone)).astimezone(dt.timezone.utc)
+    except (ValueError, OverflowError) as exc:
+        raise ValidationError("INVALID_TIMESTAMP", f"Invalid date or time '{value}'.") from exc
     return (instant, (digits or "").rstrip("0"))
 
 
@@ -200,11 +203,24 @@ def append_jsonl_line(path: Path, obj: Any, *, mode: int = 0o600) -> bytes:
 
 
 @contextmanager
-def file_lock(lock_path: Path, *, exclusive: bool) -> Iterator[None]:
+def file_lock(lock_path: Path, *, exclusive: bool, read_only: bool = False) -> Iterator[None]:
     """Advisory flock on a dedicated lockfile, safe across concurrent processes and worktrees."""
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    clean_stale_pending(lock_path.parent)
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    if read_only:
+        if exclusive:
+            raise ValueError("A read-only lock cannot be exclusive")
+        try:
+            fd = os.open(str(lock_path), os.O_RDONLY)
+        except FileNotFoundError:
+            # Fresh clone: a concurrent first writer must create the lock before
+            # publishing data. Discard the read if it raced that creation.
+            yield
+            if lock_path.exists():
+                raise RetryableError("CONCURRENT_WRITE", "A local writer started. Retry the handoff.")
+            return
+    else:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        clean_stale_pending(lock_path.parent)
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
         yield

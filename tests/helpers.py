@@ -18,7 +18,8 @@ from devstatus.git_ops import GIT_BIN  # noqa: E402
 
 # Tests act as the human owner by default, even when the suite itself runs inside an agent session.
 AGENT_ENV_MARKERS = ("DEVSTATUS_AGENT", "CLAUDECODE")
-for _marker in AGENT_ENV_MARKERS:
+# Synthetic remotes have no relationship to the CI runner's pull-request base.
+for _marker in (*AGENT_ENV_MARKERS, "DEVSTATUS_BASE", "GITHUB_BASE_REF", "CI_MERGE_REQUEST_DIFF_BASE_SHA"):
     os.environ.pop(_marker, None)
 
 
