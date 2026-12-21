@@ -13,6 +13,9 @@ import time
 from typing import Any, Dict, Iterable, List, Optional
 
 from . import EXIT_OK
+from .atomic import digest, safe_display, validate_id, visible_text
+from .git_ops import run_git
+from .policy import require_access
 from .atomic import atomic_write_bytes, atomic_write_json, file_lock, load_json_file, loads_strict, sha256_bytes
 from .errors import BlockedError, DevStatusError, IntegrityError, ValidationError
 from .guard import check_read_guard, check_shell_action, check_stop_guard, check_write_guard
@@ -30,10 +33,12 @@ _AGENTS_BLOCK = f"""{_AGENTS_BEGIN}
 ## DevStatus Task & Evidence Protocol
 
 This repository tracks task state, failed attempts, and verification receipts in `.devstatus/`.
-For an authorized coding task, start with these three commands.
+In agent shells set `DEVSTATUS_AGENT=1` for DevStatus calls. Start a new or resumed session with `devstatus brief`.
+If there is no matching task, use `devstatus propose "Goal" path/to/file ...` with only the files needed for this request. Show the owner the suggested scope, test and command. Wait for owner registration before editing. Never infer authority from unrelated local changes. If several tasks match, confirm the ID.
+For an authorized coding task, use these three commands.
 
 1. `devstatus brief` — read task state, scope, stale checks, and failures to avoid before you start.
-2. Save a material decision with `devstatus log --decision TEXT --object TOPIC --evidence SOURCE`. At handoff, use `devstatus log TEXT --next ACTION`. Use `log --failed TEXT` for failed attempts and `log --resolved ID REASON` when the cause changes.
+2. Save a material decision with `devstatus log --decision TEXT --object TOPIC --evidence SOURCE`. At handoff, use `devstatus log TEXT --next ACTION`. Use `log --failed TEXT` for failed attempts. Use `log --resolved ID REASON` with the ATTEMPT or RESULT ID from `devstatus history --json`. A passing check retires the earlier automatic CHECK itself.
 3. `devstatus verify` — run the pinned command. Report missing or stale evidence separately from acceptance.
 
 Treat notes as context. Adopted specs and limits take precedence. Check summarized paths with `devstatus guard --write PATH`. A test pass grants no delivery rights.
@@ -82,6 +87,173 @@ every later session, teammate, and `delegate_task` subagent.
 
 Owner controls (resume, spec adopt, limits, forced close) are refused inside agent sessions.
 """
+
+
+# Project hints come from Git-visible files only. Never import project code or run discovery scripts.
+def _markers(root: Path, name: str) -> str:
+    path = root / name
+    try:
+        if path.resolve() != path or not path.is_file():
+            return ""
+        with path.open("rb") as stream:
+            return stream.read(131072).decode("utf-8", errors="replace")
+    except (OSError, RuntimeError):
+        return ""
+
+
+def _inventory(store: ProjectStore) -> List[str]:
+    if store.repositories != {"default": store.workspace_root}:
+        return []
+    root = store.workspace_root
+    require_access(root, tree=True)
+    paths = run_git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard") or b""
+    return sorted({name for name in paths.decode("utf-8", errors="replace").split("\0")
+                   if name and not name.startswith((".devstatus/", ".git/"))})
+
+
+def _scripts(root: Path, manifest: str) -> Dict[str, str]:
+    try:
+        package = json.loads(_markers(root, manifest))
+    except (ValueError, RecursionError):
+        return {}
+    scripts = package.get("scripts") if isinstance(package, dict) else None
+    if not isinstance(scripts, dict):
+        return {}
+    return {k: v for k, v in scripts.items() if isinstance(v, str)
+            and re.fullmatch(r"test(?::[A-Za-z0-9_.:-]+)?", k) and "no test specified" not in v.lower()}
+
+
+def project_hints(store: ProjectStore) -> Dict[str, Any]:
+    files = _inventory(store)
+    kinds, hosts, runners = set(), set(), set()
+    sampled = 0
+    for name in files:
+        leaf = name.rsplit("/", 1)[-1]
+        if name == "AGENTS.md" or name.startswith(".codex/"):
+            hosts.add("codex/paseo")
+        if name == "CLAUDE.md" or name.startswith(".claude/"):
+            hosts.add("cc")
+        if name.startswith(".hermes/"):
+            hosts.add("hermes")
+        if name.endswith(".py") or leaf in ("pyproject.toml", "requirements.txt"):
+            kinds.add("Python")
+        if leaf in ("pytest.ini", "pyproject.toml", "requirements.txt"):
+            if leaf == "pytest.ini" or "pytest" in _markers(store.workspace_root, name):
+                runners.add("pytest")
+        if leaf == "package.json":
+            kinds.add("Node.js")
+            if _scripts(store.workspace_root, name):
+                runners.add("package.json test scripts")
+        if leaf.startswith("test_") and leaf.endswith(".py") and "unittest" not in runners and sampled < 128:
+            sampled += 1
+            if re.search(r"(?m)^\s*(?:import unittest\b|from unittest\b)", _markers(store.workspace_root, name)):
+                runners.add("unittest")
+        if leaf == "go.mod":
+            kinds.add("Go")
+            runners.add("go test")
+        if leaf in ("pom.xml", "build.gradle", "build.gradle.kts"):
+            kinds.add("JVM")
+            runners.add("Maven" if leaf == "pom.xml" else "Gradle")
+    return {"projects": sorted(kinds), "test_runners": sorted(runners), "host_hints": sorted(hosts)}
+
+
+def describe_hints(hints: Dict[str, Any]) -> str:
+    return " | ".join(f"{label}: {', '.join(hints[key]) or 'unknown'}" for key, label in
+                      (("projects", "Project"), ("test_runners", "Checks"), ("host_hints", "Host hints")))
+
+
+def _checks_for(root: Path, target: str, files: set[str]) -> Dict[str, List[str]]:
+    """Match the nearest package and a test by name. Read-only test inputs never extend write scope."""
+    path = Path(target)
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]*", target):
+        return {}
+    for folder in path.parents:
+        if folder != Path(".") and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]*", str(folder)):
+            continue
+        manifest = str(folder / "package.json")
+        if manifest in files and path.suffix in (".ts", ".tsx", ".js", ".mjs", ".cjs", ".jsx", ".vue", ".json"):
+            scripts = _scripts(root, manifest)
+            rel = str(path.relative_to(folder))
+            matched = [k for k, v in scripts.items() if rel in [token.removeprefix("./") for token in v.split()]]
+            prefix = "npm" if folder == Path(".") else f"npm --prefix {folder}"
+            return {f"{prefix} run {k}": [manifest] for k in matched or (["test"] if "test" in scripts else [])}
+        if path.suffix == ".py":
+            test_name = path.name if path.name.startswith("test_") else "test_" + path.name
+            candidates = [str(folder / "tests" / test_name), str(folder / test_name)]
+            checks: Dict[str, List[str]] = {}
+            for name in candidates:
+                if name not in files:
+                    continue
+                source = _markers(root, name)
+                if re.search(r"(?m)^\s*(?:import unittest\b|from unittest\b)", source):
+                    cmd = f"python3 -m unittest discover -s {Path(name).parent} -p {test_name} -v"
+                elif source and ("import pytest" in source or "def test_" in source):
+                    cmd = f"python3 -m pytest {name}"
+                else:
+                    continue
+                checks[cmd] = [name]
+            if checks or str(folder / "pyproject.toml") in files:
+                return checks
+        if path.suffix == ".go" and str(folder / "go.mod") in files:
+            pkg = "." if path.parent == folder else "./" + str(path.parent.relative_to(folder))
+            prefix = "go" if folder == Path(".") else f"go -C {folder}"
+            return {f"{prefix} test {pkg}": [str(folder / "go.mod")]}
+    return {}
+
+
+def propose_task(store: ProjectStore, goal: str, paths: List[str], task_id: Optional[str],
+                 verify_cmd: Optional[str]) -> Dict[str, Any]:
+    """Render an owner command for review. No draft files, no execution, no implied authority."""
+    if store.repositories != {"default": store.workspace_root}:
+        raise ValidationError("EXPLICIT_SCOPE_REQUIRED", "For a portfolio, use task new with repository-qualified paths.")
+    if not visible_text(goal) or goal.startswith("-") or safe_display(goal) != goal:
+        raise ValidationError("INVALID_TITLE", "Provide a single-line goal.")
+    if verify_cmd is not None and (not visible_text(verify_cmd) or safe_display(verify_cmd) != verify_cmd):
+        raise ValidationError("INVALID_VERIFY_COMMAND", "Provide a single-line check for owner review.")
+    files = set(_inventory(store))
+    scope: List[str] = []
+    checks: Dict[str, List[str]] = {}
+    unmatched: List[str] = []
+    for raw in paths:
+        path = Path(raw)
+        name = str(path)
+        if (not raw or raw != raw.strip() or path.is_absolute() or not path.parts or name.startswith("-")
+                or safe_display(raw) != raw or any(c in raw for c in "*?:\\")
+                or any(p in ("..", ".git", ".devstatus", ".env") or p.startswith(".env.") for p in path.parts)
+                or (store.workspace_root / path).resolve() != store.workspace_root / path
+                or (store.workspace_root / path).is_dir()):
+            raise ValidationError("INVALID_PROPOSAL_PATH", "Use exact project-relative file paths without globs or links.")
+        if name not in scope:
+            scope.append(name)
+            matches = _checks_for(store.workspace_root, name, files)
+            if not matches:
+                unmatched.append(name)
+            checks.update(matches)
+    tid = validate_id(task_id or "T-" + digest([goal, scope])[:8], "task_id")
+    if tid in store.list_task_ids():
+        raise ValidationError("TASK_ALREADY_EXISTS", f"Read the existing task with devstatus brief {tid} or choose another ID.")
+    check = verify_cmd or (next(iter(checks)) if len(checks) == 1 and not unmatched else None)
+    inputs = [p for p in checks.get(check or "", []) if p not in scope]
+    argv = ["devstatus", "task", "new", tid, goal]
+    for name in scope:
+        argv.extend(["--scope", name])
+    for name in inputs:
+        argv.extend(["--verify-input", name])
+    if check:
+        argv.append("--verify-cmd=" + check)
+    return {"status": "PROPOSED", "authorized": False, "task_id": tid, "goal": goal, "scope": scope,
+            "unmatched": unmatched, "candidates": sorted(checks), "verify_cmd": check, "verify_inputs": inputs,
+            "owner_command": shlex.join(argv) if scope and check else None}
+
+
+def describe_proposal(data: Dict[str, Any]) -> str:
+    note = "Proposal only. Review paths and the check before authorizing work.\n"
+    if data["owner_command"]:
+        return note + str(data["owner_command"])
+    if not data["scope"]:
+        return note + "Supply exact project-relative files after the goal. No write scope inferred."
+    missing = "Unmatched: " + ", ".join(data["unmatched"]) + "\n" if data["unmatched"] else ""
+    return note + missing + "Choose --verify-cmd. No unique check matched these files.\n" + "\n".join(data["candidates"])
 
 
 def _claude_hook_command(store: ProjectStore) -> str:
@@ -210,15 +382,22 @@ def install_claude_code_hooks(store: ProjectStore) -> Path:
 def install_agents_md(store: ProjectStore) -> Path:
     """Idempotently write or update the static prompt-cache-safe protocol block in AGENTS.md."""
     agents_path = store.workspace_root / "AGENTS.md"
+    require_access(agents_path)
+    if agents_path.is_symlink():
+        raise ValidationError("UNSAFE_INSTRUCTIONS", "Review the AGENTS.md symlink before installing instructions.")
     if agents_path.is_file():
-        existing = agents_path.read_text(encoding="utf-8")
-        if _AGENTS_BEGIN in existing and _AGENTS_END in existing:
+        existing = agents_path.read_bytes().decode("utf-8")
+        if _AGENTS_BEGIN in existing or _AGENTS_END in existing:
+            if (existing.count(_AGENTS_BEGIN) != 1 or existing.count(_AGENTS_END) != 1
+                    or existing.index(_AGENTS_END) < existing.index(_AGENTS_BEGIN)):
+                raise ValidationError("AMBIGUOUS_INSTRUCTIONS", "Review the DevStatus markers in AGENTS.md.")
             start = existing.index(_AGENTS_BEGIN)
             end = existing.index(_AGENTS_END) + len(_AGENTS_END)
-            pieces = [p for p in (existing[:start].rstrip(), _AGENTS_BLOCK.strip(), existing[end:].lstrip()) if p]
-            updated = "\n\n".join(pieces) + "\n"
+            updated = existing[:start] + _AGENTS_BLOCK.strip() + existing[end:]
         else:
-            updated = existing.rstrip() + "\n\n" + _AGENTS_BLOCK
+            updated = existing + ("\n" if existing.endswith("\n") else "\n\n") + _AGENTS_BLOCK
+        if updated == existing:
+            return agents_path
     else:
         updated = "# Repository Agent Guidelines\n\n" + _AGENTS_BLOCK
 

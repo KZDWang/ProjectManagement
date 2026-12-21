@@ -4,6 +4,12 @@
 
 DevStatus is a local Python CLI for coding agents and developers. It uses Git and the Python 3.9+ standard library. Keep your existing issue tracker, review process and CI. You can reuse an issue ID as the task ID. No account, server or background worker is required.
 
+## Try it in another repository
+
+Install once with `uv tool install .` or `pipx install .`. From the target repository run `devstatus init --preview` to inspect project and client hints without changing files. The owner runs `devstatus init` and chooses the integration, or uses `devstatus init --host paseo` for Paseo with Codex.
+
+Ask your agent to propose a task with `devstatus propose "Goal" path/to/file`. Review the suggested scope and check before running the printed owner command. On reconnect, run `devstatus brief`. See the [walkthrough](docs/getting-started.md).
+
 ## Start with one task
 
 Try the [self-contained demo](examples/demo_walkthrough.py) with `python3 examples/demo_walkthrough.py`. It creates a temporary Git repository, makes a test receipt stale and checks that an owner pause blocks edits.

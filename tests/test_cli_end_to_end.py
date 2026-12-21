@@ -132,5 +132,68 @@ class CliEndToEndTests(unittest.TestCase):
         self.cli("task", "show", "NOPE-99", expected_code=EXIT_INVALID_ARGS)
 
 
+    def test_read_only_preview_and_first_handoff(self) -> None:
+        original = b"# Project rules\r\nPreserve all text.  \r\n"
+        agents = self.repo / "AGENTS.md"
+        agents.write_bytes(original)
+        preview = json.loads(self.cli("init", "--preview", "--json").stdout)
+        self.assertEqual(preview["projects"], ["Python"])
+        self.assertIn("codex/paseo", preview["host_hints"])
+        self.assertFalse((self.repo / ".devstatus").exists())
+        self.assertFalse((self.repo / ".git/devstatus").exists())
+        self.assertEqual(agents.read_bytes(), original)
+        self.cli("init", "--host", "paseo")
+        installed = agents.read_bytes()
+        self.assertTrue(installed.startswith(original))
+        self.assertIn(b"devstatus propose", installed)
+        self.cli("init", "--host", "codex")
+        self.assertEqual(agents.read_bytes(), installed)
+        empty = json.loads(self.cli("brief", "--json").stdout)
+        self.assertFalse(empty["can_continue"])
+        self.assertEqual(empty["allowed_actions"], ["read"])
+        self.assertEqual(empty["status"], "NO_TASKS")
+
+    def test_proposal_selects_local_check_without_authorizing_work(self) -> None:
+        import shlex
+        from unittest.mock import patch
+
+        self.cli("init")
+        (self.repo / "tests/test_tokens.py").write_text("import unittest\n")
+        (self.repo / "unrelated.md").write_text("pre-existing edits")
+        with patch.dict("os.environ", DEVSTATUS_AGENT="1"):
+            result = self.cli("propose", "Repair user's tokens", "src/auth/tokens.py", "--id", "T-3", "--json")
+            proposal = json.loads(result.stdout)
+            self.assertEqual(proposal["scope"], ["src/auth/tokens.py"])
+            self.assertEqual(proposal["verify_inputs"], ["tests/test_tokens.py"])
+            self.assertFalse(proposal["authorized"])
+            self.assertIn("unittest discover -s tests -p test_tokens.py", proposal["verify_cmd"])
+            args = shlex.split(proposal["owner_command"])[1:]
+            self.cli(*args, expected_code=EXIT_BLOCKED)
+        self.assertFalse((self.repo / ".devstatus/tasks/T-3").exists())
+        self.cli(*args)
+        self.assertIn("Repair user's tokens", self.cli("brief").stdout)
+        self.cli("guard", "--write", "tests/test_tokens.py", expected_code=EXIT_BLOCKED)
+
+    def test_proposal_does_not_execute_scripts_or_guess_unrelated_scope(self) -> None:
+        self.cli("init")
+        web = self.repo / "packages/ui"
+        web.mkdir(parents=True)
+        (web / "package.json").write_text(json.dumps({"scripts": {
+            "test": "touch ran-package", "test:chart": "node check-chart.js"}}))
+        (web / "check-chart.js").write_text("throw Error()")
+        (self.repo / "package.json").write_text('{"scripts":{"test":"touch ran-root"}}')
+        proposal = json.loads(self.cli("propose", "Repair UI", "packages/ui/check-chart.js", "--json").stdout)
+        self.assertEqual(proposal["verify_cmd"], "npm --prefix packages/ui run test:chart")
+        self.assertEqual(proposal["verify_inputs"], ["packages/ui/package.json"])
+        self.assertFalse((web / "ran-package").exists())
+        self.assertFalse((self.repo / "ran-root").exists())
+        for paths in ([], ["README.md"], ["packages/ui/check-chart.js", "docs/spec.md"]):
+            data = json.loads(self.cli("propose", "Review", *paths, "--json").stdout)
+            self.assertIsNone(data["owner_command"])
+        (self.repo / "linked").symlink_to(self.repo.parent, target_is_directory=True)
+        for invalid in ("../escape.py", ".git/config", ".devstatus/config.json", "**", ".env", "linked/outside"):
+            self.cli("propose", "Review", invalid, expected_code=EXIT_INVALID_ARGS)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,10 @@ All subcommands accept `-C <dir>` / `--cwd <dir>` before the subcommand and `--j
 
 ## Everyday handoff
 
+In a single Git repository, `devstatus init --preview [--json]` reports project, test runner and client hints without writing config or running scripts. Plain `init` prompts for an optional integration on first use in a terminal.
+
+Use `devstatus propose GOAL FILE... [--id ID] [--verify-cmd CMD] [--json]` for an owner-reviewed task. Suggestions support conventional Python test names, Node package test scripts and Go modules. The command reads exact paths and returns a proposal only. `owner_command` is empty when the write targets or a single check cannot be established. Review any command before execution. Use `task new` directly for custom scopes or portfolios.
+
 For an authorized task, use `devstatus brief`, `devstatus log --failed "…" --next "…"` when needed and `devstatus verify` to run the pinned command. The owner sets that command at registration or with `devstatus task set-verify TASK_ID --verify-cmd CMD`. See [product scope](product-scope.md).
 
 When a pinned check fails, is stale or has yet to run, the brief pairs the current journal suggestion with the required verification command. Pauses, write restrictions, dependencies and mandatory reviews take priority. A suggestion grants no permission.

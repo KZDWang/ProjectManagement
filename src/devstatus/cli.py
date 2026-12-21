@@ -39,7 +39,7 @@ def build_parser() -> argparse.ArgumentParser:
   verify [TASK]   Run the pinned check and record evidence for these inputs.
 
 Setup and controls
-  init, task, close (task close), spec, guard
+  init [--preview], propose GOAL FILE..., task, close (task close), spec, guard
 
 Inspect and recover
   status (brief), handoff, history, search, diff, rewind
@@ -58,12 +58,21 @@ Run devstatus COMMAND --help for arguments.""",
 
     # 1. init
     p_init = sub.add_parser("init", description="Initialize .devstatus/ in a Git repo or multi-repo workspace.")
+    p_init.add_argument("--preview", action="store_true", help="Detect local project and host hints without writing.")
     p_init.add_argument("--project", help="Explicit project identifier.")
     p_init.add_argument("--repo", action="append", default=[], metavar="ID=REL_PATH", help="Multi-repo mapping.")
     p_init.add_argument("--host", action="append", default=[], help="Install host integrations: cc, codex, paseo (Codex provider), hermes, all.")
     p_init.add_argument("--hermes-home", help="Custom Hermes directory for SKILL.md.")
     p_init.add_argument("--json", action="store_true", help="Output JSON.")
     p_init.set_defaults(handler=c.cmd_init)
+
+    proposal = sub.add_parser("propose", description="Draft a task and test for owner review without writing or executing it.")
+    proposal.add_argument("goal", help="Single-line goal.")
+    proposal.add_argument("paths", nargs="*", help="Exact write targets relative to the project root.")
+    proposal.add_argument("--id", dest="task_id", help="Use the project issue ID.")
+    proposal.add_argument("--verify-cmd", help="Suggest this check instead of automatic matching.")
+    proposal.add_argument("--json", action="store_true")
+    proposal.set_defaults(handler=c.cmd_propose)
 
     # 2. task
     p_task = sub.add_parser("task", description="Create, list, claim, pause, resume, or close tasks.")

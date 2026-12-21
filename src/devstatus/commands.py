@@ -15,7 +15,7 @@ from .errors import BlockedError, ValidationError
 from .evidence import material_pins
 from .guard import check_read_guard, check_stop_guard, check_task_writable, check_write_guard
 from .handoff import assemble_handoff, related_failures, render_brief
-from .hosts import handle_claude_code_hook, install_hosts
+from .hosts import describe_hints, describe_proposal, handle_claude_code_hook, install_hosts, project_hints, propose_task
 from .journal import TaskJournal
 from .journal_replay import HUMAN_ONLY_EVENT_KINDS
 from .policy import require_human, running_in_agent_session
@@ -41,11 +41,27 @@ def _resolve_optional_task(store: ProjectStore, explicit: Optional[str]) -> Opti
         return None
 
 
-# ---------------------------------------------------------------------------
-# Subcommand Handlers
-# ---------------------------------------------------------------------------
+def cmd_propose(args: argparse.Namespace, cwd: Path) -> int:
+    store = open_store(cwd, read_only=True)
+    data = propose_task(store, args.goal, args.paths, args.task_id, args.verify_cmd)
+    if args.json:
+        print_json(data)
+    else:
+        print(describe_proposal(data))
+    return EXIT_OK
+
 
 def cmd_init(args: argparse.Namespace, cwd: Path) -> int:
+    if args.preview:
+        if args.repo or args.project or args.host or args.hermes_home:
+            raise ValidationError("PREVIEW_ONLY", "Use init --preview without installation options.")
+        hints = project_hints(open_store(cwd, read_only=True, auto_discover_single_repo=True))
+        if args.json:
+            print_json({"preview": True, **hints})
+        else:
+            print(describe_hints(hints))
+            print("No changes. For Codex or Paseo use devstatus init --host codex.")
+        return EXIT_OK
     require_human("init")
     repos_map: Optional[Dict[str, str]] = None
     if args.repo:
@@ -57,6 +73,13 @@ def cmd_init(args: argparse.Namespace, cwd: Path) -> int:
             repos_map[rid.strip()] = rel.strip()
 
     store, created = init_store(cwd, project_name=args.project, repositories=repos_map)
+    hints = project_hints(store)
+    prompted = created and not args.host and not args.json and sys.stdin.isatty() and sys.stdout.isatty()
+    if prompted:
+        print(describe_hints(hints))
+        choice = input("Add instructions (codex or paseo), hooks (cc), or a skill (hermes)? Enter skips: ").strip()
+        if choice:
+            args.host = [choice]
     installed_hosts: Dict[str, str] = {}
     if args.host:
         h_home = Path(args.hermes_home).expanduser() if args.hermes_home else None
@@ -73,6 +96,7 @@ def cmd_init(args: argparse.Namespace, cwd: Path) -> int:
                 "runtime_dir": str(store.runtime_dir),
                 "repositories": {k: str(v) for k, v in store.repositories.items()},
                 "hosts_installed": installed_hosts,
+                "detected": hints,
             }
         )
     else:
@@ -80,6 +104,10 @@ def cmd_init(args: argparse.Namespace, cwd: Path) -> int:
         print(f"{verb} DevStatus project '{store.project_name}' at {store.workspace_root}")
         print(f"  Git-tracked contracts : {store.contract_dir}")
         print(f"  Worktree-shared state : {store.runtime_dir}")
+        if not prompted:
+            print("  " + describe_hints(hints))
+        if not store.list_task_ids():
+            print('  Next: devstatus propose "Goal" path/to/file')
         if installed_hosts:
             print("  Host integrations     : " + ", ".join(f"{k} -> {v}" for k, v in installed_hosts.items()))
     return EXIT_OK
@@ -419,6 +447,13 @@ def cmd_verify(args: argparse.Namespace, cwd: Path) -> int:
 
 def cmd_brief(args: argparse.Namespace, cwd: Path) -> int:
     store = open_store(cwd, read_only=True)
+    if not args.task_id and not store.list_task_ids():
+        message = 'No registered task. Suggest files with devstatus propose "Goal" path/to/file for owner review.'
+        if args.json:
+            print_json({"status": "NO_TASKS", "can_continue": False, "allowed_actions": ["read"], "brief": message})
+        else:
+            print(message)
+        return EXIT_OK
     tid = infer_task_id(store, args.task_id)
     packet = assemble_handoff(store, tid)
     if args.if_changed and args.if_changed == packet["state_sha256"]:
