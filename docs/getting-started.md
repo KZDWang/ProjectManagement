@@ -1,63 +1,80 @@
-# Getting started
+# Getting Started
 
-Use the checkout directory named `DevStatus` as your working directory. The launchers use `/usr/bin/python3` and a local Git executable. The examples require a POSIX filesystem. macOS is the tested environment.
+DevStatus runs on macOS and Linux with Git and Python 3.9+. It requires no API keys, servers, or external Python packages.
 
-## Prepare the examples
+## 1. Install
 
-On a new checkout, run these commands in order.
-
-```sh
-/usr/bin/python3 --version
-git --version
-/usr/bin/python3 -IB portfolio_demo.py
-/usr/bin/python3 -IB documents_demo.py
-/usr/bin/python3 -IB impact_demo.py
+```bash
+uv tool install .
+# or: pipx install .
+# or run ./devstatus directly from a clone
 ```
 
-The first script creates four projects with five small local Git repositories. The second supplies document versions, decisions and trial evidence. The third supplies a test plan and recorded results. The repositories have no remotes. All three scripts use files inside the checkout.
+## 2. Initialize a Repository
 
-The preview keeps example data in `.local/portfolio-demo-v3/`. If a step reports that its files already exist, inspect the existing example before proceeding. Repeating setup can obscure the history you are trying to understand. Older sample directories and exercise permissions are left untouched.
+On the machine that runs the commands, open a Git repository. Check that `devstatus --version` works in the agent's shell too. Preview without changing files, then initialize as the project owner.
 
-## Compare project boundaries
-
-| Project and task | What to look for |
-| --- | --- |
-| `reports T-01` | The specification and implementation live in different repositories. The implementation has changed since a passing test. Work is paused. |
-| `templates T-01` | The same task ID belongs to another project. Its specification, decision and verification remain independent. |
-| `manuals DOC-9` | The recorded failure applies to the selected task. A change outside the task scope does not erase it. |
-| `lab NEW-7` | There is a draft but no commit or test record. Missing evidence cannot establish a pass. |
-
-```sh
-./project-status reports T-01 --text
-./project-status templates T-01 --text
-./project-status manuals DOC-9 --text
-./project-status lab NEW-7 --text
+```bash
+devstatus init --preview
+devstatus init
 ```
 
-## Read a decision in context
+### Personal use
 
-```sh
-./project-docs reports T-01 spec v1 --text
-./project-docs reports T-01 spec --text
-./project-docs templates T-01 spec --text
+With a new single repository, the default stores records under `~/.local/state/devstatus`. To use another location, set `DEVSTATUS_HOME` to an absolute, private directory outside Git repositories (mode 0700). Use the same directory and account in the agent's command environment. Setup does not edit the project, Git metadata, client or shell settings. Preview uses Git-visible names and bounded reads of test and package files.
+
+Personal tasks belong to the local checkout and branch. A linked worktree, another clone or a different branch gets separate records. Return to the original worktree and branch to resume. Moving or recreating a checkout can invalidate its binding. The owner's terminal and the agent must run on the same execution machine. For a remote bridge, this means the machine where file operations run.
+
+### Team opt-in
+
+An existing team configuration takes priority. Independent Git repositories nested under a team workspace only join it if explicitly registered. To create one, explicitly run `devstatus init --team`. It creates `.devstatus/config.json` and Git-local runtime state. Only records deliberately added to Git travel with the branch. Personal notes, controls and receipts stay separate. Register the approved scope and verify again in the team context.
+
+For an approved project integration add `--host paseo` or `--host codex` to `init --team`. Both edit `AGENTS.md`. Claude Code also changes `.claude/settings.json`. See [host integrations](agent-integration.md).
+
+For a multi-repository umbrella directory without a single root Git repo:
+
+```bash
+devstatus init --team --project my-platform --repo api=services/api --repo web=apps/web
 ```
 
-The report started as a single title column. Decision D2 added the date to distinguish reports with the same title. The proposed notes column was rejected. The sorting proposal remained a draft. Reading the original v1 leaves the current selection at v2. Templates retain their own v1.
+## 3. Ask for a task proposal
 
-## Hand off a blocked task
+Give the agent a goal. The agent identifies the smallest set of files it intends to edit and proposes a check. For example, in a repository with `scripts/tests/test_validate_docs.py`:
 
 ```sh
-./project-handoff reports T-01 --text
-./project-rehearse reports T-01 --text
+devstatus propose "Fix local link lookup" scripts/validate_docs.py --id DOC-27
 ```
 
-Look for `Restored MATCH`, `Strict check BLOCKED` and `Decision PAUSED` together. The rehearsal rebuilt the same state from its sources. The person taking over still has to respect the pause.
+The proposal prints a suggested owner command. Review the files, dependencies and test command before running it from the project root in an owner terminal. A matched test outside the proposed write scope is a read-only verification input. If the check is ambiguous or missing, provide `--verify-cmd`. Without exact file paths DevStatus asks for them and grants no access. It never treats the current dirty tree as an assignment.
 
-## Troubleshooting
+A new agent starts with `devstatus brief`. With no task, it sees a setup hint. Once registered, the same command shows the goal, restrictions, evidence and next action. Use a task ID when selection is ambiguous. For an explicit, client-neutral handoff ask the agent to run `devstatus resume TASK_ID`. Give the host access to this checkout and set `DEVSTATUS_AGENT=1` only in its command environment. Without an integration, the client needs this explicit entry point.
 
-- **Unknown project or change** — use the exact pair in the table. Check that setup completed in this checkout.
-- **No catalog or test plan** — the document and check scripts follow portfolio setup. A missing registration stays visible until supplied.
-- **No permission to write** — ordinary queries are read-only. The synthetic trial has separate controls documented in the [command reference](cli.md).
-- **No automatic agent updates** — the host has to call DevStatus. Start with the [Python example](agent-integration.md).
+## 4. Daily Workflow
 
-For the meaning of status fields and exit codes, see [Verification](verification.md).
+The owner should review a check before pinning it. It runs with the caller's environment in the project and can generate files. Use an isolated checkout for side-effecting checks. Personal mode pins specification source files in place, so editing an adopted source invalidates prior evidence.
+
+```bash
+# The owner creates and claims an authorized task
+devstatus task new T-01 "Add refresh token rotation" \
+  --scope "src/auth/**" --scope "tests/**" \
+  --verify-cmd "pytest tests/test_auth.py" \
+  --claim
+
+# Optional owner step when the work uses a specification
+devstatus spec adopt docs/auth-spec.md
+
+# The agent reads the handoff, records failures as needed and runs the pinned command
+devstatus brief
+devstatus log --failed "In-memory blacklist lost state across workers" --next "Store family ID in DB"
+
+# Run verification and write receipt.json
+devstatus verify
+
+# View compact handoff capsule
+devstatus brief
+
+# The owner can close this task once the required checks pass
+devstatus task close -r "All rotation tests green"
+```
+
+Set `DEVSTATUS_AGENT=1` in agent sessions. When there are several matching tasks, select one explicitly. Refer to [product scope](product-scope.md) for when formal review, change auditing and historical records apply.

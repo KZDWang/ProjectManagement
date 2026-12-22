@@ -1,45 +1,66 @@
-# How DevStatus builds a handoff
+# Architecture
 
-A task is identified by a project and a change ID. Within that scope, a document has a purpose, a working choice belongs to an object, and each test refers to a specific input. The handoff combines those facts at read time.
+## Personal storage
+
+The CLI defaults to a private store on new single repositories. Records and runtime data live below a user-owned directory outside Git. Identity combines the canonical Git common directory, checkout and Git directory identities with the branch (or detached commit). Tasks, notes, claims, pauses and receipts are local to that binding. Separate personal stores do not coordinate edits. Use team mode for shared controls. The same handoff reducer checks input fingerprints, task limits and specification integrity in both modes.
+
+A repository contract always takes precedence over personal state. Team initialization imports no personal data. A private receipt records its binding and cannot prove a team check.
+
+## Team storage
+
+DevStatus separates **Git-committed team contracts** from **worktree-shared local runtime state**, assembling proof-carrying handoffs on demand.
 
 ```text
-project + change
-    |
-    +-- Git inputs and receipts ---------> previous result and applicability
-    +-- document originals + decisions --> current version by purpose
-    +-- change plan + check results ----> missing or invalid evidence
-    |                                      |
-    +--------------------------------------> handoff
-    |                                          |
-    +-- ordered task events ------------------> agent view
+.devstatus/ (Git-tracked)                  <git-common-dir>/devstatus/ (Worktree-shared local)
+  ├── config.json                            ├── claims.json (atomic cross-worktree locks)
+  └── tasks/<ID>/                            ├── controls.json (0ms cross-worktree PAUSED overlay)
+      ├── task.json (scope, control)         ├── writers.json (worktree -> writer ID, provenance only)
+      ├── journal/<event_id>.json            ├── journal-events/<ID>/ (mirror of locally written events)
+      ├── specs/ + decisions.jsonl           ├── journal-cache/<ID>/snapshot.json (replay cache)
+      └── receipt.json (input pins)          ├── state.sqlite (stat SHA-256 cache + FTS5)
+                                             └── logs/<ID>/*.log (raw test output)
 ```
 
-## Evidence sources
+## Module Responsibilities (`src/devstatus/`)
 
-| Code | Responsibility |
+| Module | Responsibility |
 | --- | --- |
-| `devstatus.py`, `portfolio.py` | Resolve an explicit scope, inspect allowed Git inputs and verify the referenced evidence. |
-| `documents.py`, `materials.py` | Read originals and decision chains. The materials API describes versioned read-only downloads. No server starts during a query. |
-| `impact_git.py`, `impact.py` | Compare base, HEAD, index and working files. Check registered references, required tests and evidence digests. |
-| `handoff.py`, `recovery.py` | Assemble the handoff, reproduce it in an empty directory and exercise local recovery scenarios. |
-| `journal.py` | Verify ordered events and derive the current or historical task view. |
-| `task_context.py`, `context_eval.py` | Select evidence for one request, enforce response budgets and evaluate synthetic scenarios. |
+| `errors.py` | Structured `DevStatusError` hierarchy and deterministic CLI exit codes (`0`, `2`, `3`, `4`, `5`). |
+| `models.py` | Frozen `@dataclass` domain records (`TaskControl`, `TaskRecord`, `WorktreeClaim`, `VerificationEval`). |
+| `atomic.py` | `fsync` + `os.replace` writes, `flock` file locks, canonical JSON SHA-256 digests, zoned timestamps. |
+| `git_ops.py` | Offline Git root, `git-common-dir`, worktree, tracked/untracked, symlink, and gitlink discovery. |
+| `cache.py` | Self-healing SQLite WAL store for racy-git-safe file stat hashing and FTS5 event search. |
+| `store.py` | Dual-layer path resolution, 0ms cross-worktree control overlay, and branch/claim task ID inference. |
+| `workspace.py` | Incremental workspace & task-scope fingerprinting plus exact file-level diffing against receipts. |
+| `specs.py` | Hash-chained `ADOPT` vs `DRAFT` spec ledger, bi-temporal queries, and Markdown link/anchor checks. |
+| `policy.py` | Detects agent sessions (`DEVSTATUS_AGENT`, `CLAUDECODE`) and refuses owner-only controls there. |
+| `journal_replay.py` | Pure event validation and replay reducer; merged events that clash are reported as `conflicts`, not fatal. |
+| `journal.py` | Git-tracked per-event files unioned with a machine-local mirror, ordered by a hybrid logical clock; local replay snapshots. |
+| `snapshots.py` | Last-green working-tree snapshots (temporary index + `write-tree`, pinned by `refs/devstatus/green/<task>`), `diff`, `rewind`. |
+| `verify.py` | Before/after input hashing around test execution, last-green pinning, receipt evaluation, and CI replay (`ci`). |
+| `tasks.py` | Task lifecycle transitions (`ACTIVE`/`PAUSED`/`CLOSED`) and cross-worktree scope-collision claims. |
+| `handoff.py` | Proof-carrying handoff assembly, related-failure recall by scope paths, ≤32 KiB bounding, ≤1,500-char `brief`. |
+| `guard.py` | Pre-tool write guard, best-effort Bash evidence guard, and unverified-turn completion gate (`--stop`). |
+| `hosts.py` | Idempotent host setup (hooks, deny rules, env) and the Claude Code hook handler, incl. per-session brief deltas. |
+| `acceptance.py` | Versioned criteria, executable checks, independent coverage review and result reconciliation. |
+| `impact.py` | Merge-base registration, required documents, conditional exceptions and regression selection. |
+| `evidence.py` | Read-only material pins and historical observations for the task. Adopted inputs affect verification. Deployment history is informational. |
+| `records.py` | Optional commands to archive materials and register observations. |
+| `migration.py` | Independent checkout preflight, frozen candidate, backup verification and rollback. |
+| `commands.py` | One `cmd_*` handler per subcommand with JSON/human output formatting. |
+| `cli.py` | Declarative `argparse` tree, dispatch, and exit-code mapping. |
 
-## Version and time
+The [product boundary](product-scope.md) keeps the daily CLI independent of optional command handlers. Record writers, impact analysis and migration are imported only on their respective command paths.
 
-A passing result belongs to the inputs that were checked. A change can make that result stale without erasing the original record. A newer document becomes current only through a valid adoption. A working choice records an experiment and cannot adopt a specification.
+## Key Invariants
 
-The journal distinguishes when an event was recorded from when it takes effect. A historical query can ask what was effective at a particular instant or what was known by then. The ordered originals, their digests and the checkpoint support reconstruction. A derived index can be rebuilt when it is missing.
-
-## Cost of a long session
-
-A long-lived process can reuse matching file digests and verified prefixes of the task journal. Cache entries are bounded and local to the process. The reader still checks current files and journal originals. The cost of reading and validating a growing history can increase even when the reply stays small.
-
-An agent host can replace the previous selection with a fresh one or keep it after a validated unchanged response. This limits repeated tool output. Total model input also depends on host behavior. See [Agent integration](agent-integration.md).
-
-## Limits
-
-- Examples run against an explicit, synthetic registry. Discovery and classification of an arbitrary document tree are outside the preview.
-- Coverage depends on declared paths and dependencies. A missing declaration can hide an impact.
-- Project names, task references and English commands should be explicit. Confirm the returned scope before acting. Complex negation, reopened tasks and dependency changes need human review.
-- Synthetic actors model roles. They cannot establish real identities, authorize deployment, or prove what is running on a remote service.
+1. **Journal cursor independence**: Editing source files never invalidates the task journal's optimistic concurrency `cursor`; workspace SHA-256 is attached to events as provenance metadata.
+2. **Racy-git safety**: `StateCache` re-reads file bytes whenever `mtime` or `ctime` is within 1 second of the scan wall clock.
+3. **Retroactive revocation**: A `REVOKE` event scrubs target event payloads across current views, historical `as_of` views, and the SQLite FTS5 index. Because journals are committed, the original text stays in Git history; rewrite history if a secret was logged.
+4. **One immutable file per event**: `journal/<event_id>.json` is never rewritten, so merges (including squash merges) never conflict. Reads take the union of the checkout and the machine-local mirror: sibling worktrees see each other's events before commit, a checkout of an older branch cannot hide a LIMIT, and an edited copy of a local event is replaced by the mirror copy and reported (`integrity_warnings`). Deleted or edited local event files are rewritten from the mirror on the next append (events from the current branch only). Unreadable or clashing foreign events are reported, never fatal; only a corrupted mirror exits `5`, and in Claude Code hooks that becomes a block (exit `2`) so guards never fail open.
+   - Owner controls (`LIMIT`, `WITHDRAW`, `REVOKE`) that were not written on this machine count only when the file is committed at `HEAD` unchanged, so a file dropped into the checkout cannot lift a limit.
+   - `CHOOSE`/`DECIDE` recorded on another branch (for example a deleted spike) stay local and are not applied; failed attempts, notes, checks, and limits apply everywhere.
+   - `REVOKE` replaces the target's stored copies with a redacted stub. Text that was already pushed stays in Git history.
+5. **Effective time decides the current value**: for a working choice or decision, the value that took effect last is current; back-filling an earlier one changes only historical (`--as-of`) answers. Dependencies count as done only when the whole upstream chain is closed, so reopening a task blocks writes and closing everywhere downstream.
+6. **Clock skew cannot future-date local events**: ordering uses a hybrid logical clock (`hlc`), while `at` and default effective times stay on the writer's own wall clock.
+7. **Snapshots never touch user state**: last-green trees are built from a copy of the index; `rewind` changes only in-scope working-tree files and pins the pre-rewind state to `refs/devstatus/backup/<task>` first.
