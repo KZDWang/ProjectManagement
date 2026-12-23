@@ -246,6 +246,11 @@ def head_tree_blobs(repo_root: Path, rel_dir: str) -> Dict[str, str]:
     return blobs
 
 
+def read_blob(repo_root: Path, blob_id: str) -> Optional[bytes]:
+    """Content of a Git blob by object ID, or None when the object is not available locally."""
+    return run_git(repo_root, "cat-file", "blob", blob_id, allow_missing=True)
+
+
 def last_commit_paths(repo_root: Path) -> List[str]:
     """Paths touched by the HEAD commit (empty for root/merge commits or an unborn branch)."""
     parents = run_git(repo_root, "rev-list", "--parents", "-n", "1", "HEAD", allow_missing=True)

@@ -40,7 +40,7 @@ DevStatus separates **Git-committed team contracts** from **worktree-shared loca
 | `verify.py` | Before/after input hashing around test execution, last-green pinning, receipt evaluation, and CI replay (`ci`). |
 | `tasks.py` | Task lifecycle transitions (`ACTIVE`/`PAUSED`/`CLOSED`) and cross-worktree scope-collision claims. |
 | `handoff.py` | Proof-carrying handoff assembly, related-failure recall by scope paths, ≤32 KiB bounding, ≤1,500-char `brief`. |
-| `guard.py` | Pre-tool write guard, best-effort Bash evidence guard, and unverified-turn completion gate (`--stop`). |
+| `guard.py` | Pre-tool write guard (protected paths matched by file identity), the shell allowlist for the Claude Code Bash hook, and unverified-turn completion gate (`--stop`). |
 | `hosts.py` | Idempotent host setup (hooks, deny rules, env) and the Claude Code hook handler, incl. per-session brief deltas. |
 | `acceptance.py` | Versioned criteria, executable checks, independent coverage review and result reconciliation. |
 | `impact.py` | Merge-base registration, required documents, conditional exceptions and regression selection. |
@@ -59,8 +59,11 @@ The [product boundary](product-scope.md) keeps the daily CLI independent of opti
 3. **Retroactive revocation**: A `REVOKE` event scrubs target event payloads across current views, historical `as_of` views, and the SQLite FTS5 index. Because journals are committed, the original text stays in Git history; rewrite history if a secret was logged.
 4. **One immutable file per event**: `journal/<event_id>.json` is never rewritten, so merges (including squash merges) never conflict. Reads take the union of the checkout and the machine-local mirror: sibling worktrees see each other's events before commit, a checkout of an older branch cannot hide a LIMIT, and an edited copy of a local event is replaced by the mirror copy and reported (`integrity_warnings`). Deleted or edited local event files are rewritten from the mirror on the next append (events from the current branch only). Unreadable or clashing foreign events are reported, never fatal; only a corrupted mirror exits `5`, and in Claude Code hooks that becomes a block (exit `2`) so guards never fail open.
    - Owner controls (`LIMIT`, `WITHDRAW`, `REVOKE`) that were not written on this machine count only when the file is committed at `HEAD` unchanged, so a file dropped into the checkout cannot lift a limit.
+   - A `LIMIT` committed at `HEAD` stays in force when its working copy is deleted or edited: the committed content is used and the read reports `LIMIT_RESTORED_FROM_HEAD`. Lifting it takes a committed `WITHDRAW`.
+   - An event file that did not come from this machine's mirror must have a lowercase name, and its fields are normalized on read. A file that fails either check is skipped and reported, so a look-alike ID cannot shadow a local event and a wrong field type cannot stop a read.
    - `CHOOSE`/`DECIDE` recorded on another branch (for example a deleted spike) stay local and are not applied; failed attempts, notes, checks, and limits apply everywhere.
-   - `REVOKE` replaces the target's stored copies with a redacted stub. Text that was already pushed stays in Git history.
+   - `REVOKE` replaces the target's stored copies with a redacted stub. A `REVOKE` pulled from another machine redacts this machine's mirror too, on the next append, instead of restoring the original text from it. Text that was already pushed stays in Git history.
+   - Skipped files and restored limits appear in the brief next to journal merge conflicts.
 5. **Effective time decides the current value**: for a working choice or decision, the value that took effect last is current; back-filling an earlier one changes only historical (`--as-of`) answers. Dependencies count as done only when the whole upstream chain is closed, so reopening a task blocks writes and closing everywhere downstream.
 6. **Clock skew cannot future-date local events**: ordering uses a hybrid logical clock (`hlc`), while `at` and default effective times stay on the writer's own wall clock.
 7. **Snapshots never touch user state**: last-green trees are built from a copy of the index; `rewind` changes only in-scope working-tree files and pins the pre-rewind state to `refs/devstatus/backup/<task>` first.

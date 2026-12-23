@@ -21,7 +21,7 @@ from .atomic import (
 )
 from .cache import StateCache
 from .errors import BlockedError, DevStatusError, IntegrityError, RetryableError, ValidationError
-from .git_ops import git_blob_sha1, head_tree_blobs
+from .git_ops import git_blob_sha1, head_tree_blobs, read_blob
 from .journal_replay import (
     EVENT_KINDS,
     HUMAN_ONLY_EVENT_KINDS,
@@ -34,6 +34,7 @@ from .journal_replay import (
     _finalize_view,
     validate_event_item,
 )
+from .policy import relative_to_root
 from .store import ProjectStore, resolve_effective_control
 
 __all__ = ["EVENT_KINDS", "JOURNAL_SCHEMA", "MAX_EVENT_PATHS", "ORIGINS", "SNAPSHOT_INTERVAL", "TaskJournal", "validate_event_item"]
@@ -80,7 +81,8 @@ class TaskJournal:
 
     # -- storage ---------------------------------------------------------------------------
 
-    def _parse_event_file(self, path: Path, raw: bytes) -> Dict[str, Any]:
+    def _parse_event_file(self, path: Path, raw: bytes, *, foreign: bool = False) -> Dict[str, Any]:
+        """Parse one event file. `foreign` marks a file that did not come from this machine's mirror."""
         env = loads_strict(raw)
         item = env.get("item") if isinstance(env, dict) else None
         if (
@@ -95,6 +97,14 @@ class TaskJournal:
         ):
             raise IntegrityError("INVALID_EVENT_FILE", f"Journal event file {path.name} is malformed for '{self.task_id}'.")
         parse_timestamp(str(env.get("at")))
+        if foreign:
+            # Files that arrive through Git are untrusted input. Event IDs are lowercase file names, so a
+            # look-alike ID cannot shadow a local event, and every field is normalized, so a wrong type
+            # reaches the reducer as a reported warning instead of a crash.
+            if path.stem != path.stem.lower():
+                raise IntegrityError("INVALID_EVENT_FILE", f"Journal event file {path.name} must have a lowercase name.")
+            item = {**validate_event_item(item), **({"redacted": True} if item.get("redacted") is True else {})}
+            env = {**env, "item": item}
         return {**env, "sha256": sha256_bytes(raw.rstrip(b"\n"))}
 
     def _load_dir(self, folder: Path) -> Dict[str, Tuple[Path, bytes]]:
@@ -110,38 +120,78 @@ class TaskJournal:
         for ev_id, (path, raw) in self._load_dir(self.mirror).items():
             merged[ev_id] = self._parse_event_file(path, raw)  # mirror is protected local state: corruption is fatal
             mirror_raw[ev_id] = raw
-        committed: Optional[Dict[str, str]] = None
-        for ev_id, (path, raw) in self._load_dir(self.folder).items():
+        committed = self._committed_blobs()
+        checkout = self._load_dir(self.folder)
+        for ev_id, (path, raw) in checkout.items():
             if ev_id in mirror_raw:
                 if raw != mirror_raw[ev_id]:
                     warnings.append({"id": ev_id, "code": "EDITED_COPY_RESTORED"})
                 continue
             try:
-                env = self._parse_event_file(path, raw)
-            except IntegrityError as exc:
+                env = self._parse_event_file(path, raw, foreign=True)
+            except DevStatusError as exc:
                 warnings.append({"id": ev_id, "code": exc.code})
                 continue
-            if env["item"]["kind"] in HUMAN_ONLY_EVENT_KINDS:
+            if env["item"]["kind"] in HUMAN_ONLY_EVENT_KINDS and committed.get(path.name) != git_blob_sha1(raw):
                 # Owner controls not written on this machine count only once committed: a file dropped into the
                 # checkout (e.g. via `git apply`) must not lift a LIMIT.
-                if committed is None:
-                    committed = self._committed_blobs()
-                if committed.get(path.name) != git_blob_sha1(raw):
-                    warnings.append({"id": ev_id, "code": "UNCOMMITTED_OWNER_EVENT_IGNORED"})
-                    continue
+                warnings.append({"id": ev_id, "code": "UNCOMMITTED_OWNER_EVENT_IGNORED"})
+                continue
             merged[ev_id] = env
+        self._restore_committed_limits(merged, mirror_raw, checkout, committed, warnings)
         if self.store.read_only and self.legacy_events_path.is_file():
             for legacy in self._legacy_events():
                 raw_legacy = _event_bytes(legacy)
                 merged.setdefault(legacy["item"]["id"], {**legacy, "sha256": sha256_bytes(raw_legacy.rstrip(b"\n"))})
         branch = self.store.current_branch
-        for ev_id in [k for k, e in merged.items() if k not in self._checkout_ids() and _branch_specific(e, branch)]:
+        checkout_ids = self._checkout_ids()
+        for ev_id in [k for k, e in merged.items() if k not in checkout_ids and _branch_specific(e, branch)]:
             # Working choices/decisions from another branch (possibly deleted) stay local and are not applied.
             del merged[ev_id]
+        revoked = {e["item"]["ref"] for e in merged.values() if e["item"]["kind"] == "REVOKE"}
+        for ev_id in revoked & merged.keys():
+            # A REVOKE pulled from another machine: this machine's mirror still holds the original text.
+            # Never hand it on; `append` rewrites the stored copies under the exclusive lock.
+            if not merged[ev_id]["item"].get("redacted"):
+                merged[ev_id] = {**self._redacted(merged[ev_id]), "sha256": merged[ev_id]["sha256"]}
+        warnings = [w for w in warnings if not (w["code"] == "EDITED_COPY_RESTORED" and w["id"] in revoked)]
         events = sorted(merged.values(), key=lambda e: (e["hlc"], e["item"]["id"]))
         for n, env in enumerate(events, 1):
             env["n"] = n
         return events, warnings
+
+    def _restore_committed_limits(
+        self,
+        merged: Dict[str, Dict[str, Any]],
+        mirror_raw: Dict[str, bytes],
+        checkout: Dict[str, Tuple[Path, bytes]],
+        committed: Dict[str, str],
+        warnings: List[Dict[str, str]],
+    ) -> None:
+        """A LIMIT committed at HEAD stays in force whatever happens to its working copy.
+
+        Deleting or editing the checkout file of a limit written on another machine must not lift it, so the
+        committed blob is authoritative. Lifting a limit takes a WITHDRAW, which itself counts only once committed.
+        """
+        info = self.store.git_info
+        if info is None:
+            return
+        for name, blob_id in committed.items():
+            ev_id = name[:-5] if name.endswith(".json") else ""
+            if not ev_id or ev_id in mirror_raw:
+                continue
+            if ev_id in checkout and git_blob_sha1(checkout[ev_id][1]) == blob_id:
+                continue
+            raw = read_blob(info.toplevel, blob_id)
+            if raw is None:
+                continue
+            try:
+                env = self._parse_event_file(self.folder / name, raw, foreign=True)
+            except DevStatusError:
+                continue
+            if env["item"]["kind"] == "LIMIT":
+                merged[ev_id] = env
+                warnings.append({"id": ev_id, "code": "LIMIT_RESTORED_FROM_HEAD"})
 
     def _checkout_ids(self) -> Set[str]:
         if not self.folder.is_dir():
@@ -150,13 +200,11 @@ class TaskJournal:
 
     def _committed_blobs(self) -> Dict[str, str]:
         info = self.store.git_info
-        if info is None:
+        # By file identity: a checkout opened under another spelling still has its committed owner events.
+        rel = relative_to_root(self.folder, info.toplevel) if info is not None else None
+        if info is None or rel is None:
             return {}
-        try:
-            rel = self.folder.relative_to(info.toplevel).as_posix()
-        except ValueError:
-            return {}
-        return head_tree_blobs(info.toplevel, rel)
+        return head_tree_blobs(info.toplevel, rel.as_posix())
 
     def _write_event(self, envelope: Dict[str, Any]) -> bytes:
         raw = _event_bytes(envelope)
@@ -184,18 +232,32 @@ class TaskJournal:
             if not target.is_file() or target.read_bytes() != data:
                 atomic_write_bytes(target, data, mode=0o644)
 
-    def _scrub_revoked(self, events: List[Dict[str, Any]], target_id: str) -> bool:
-        """Replace the revoked event's stored copies with a redacted stub so the text is not committed."""
-        target = next((e for e in events if e["item"]["id"] == target_id), None)
-        if target is None:
-            return False
+    @staticmethod
+    def _redacted(target: Dict[str, Any]) -> Dict[str, Any]:
+        """The event with its text and evidence removed, as stored after a REVOKE."""
         item = {
             k: v for k, v in target["item"].items() if k in ("id", "kind", "object", "actor", "ref", "outcome", "action")
         }
         item.update(text="[REDACTED BY REVOKE]", redacted=True)
         stub = {k: v for k, v in target.items() if k not in ("n", "sha256")}
         stub["item"] = item
-        raw = _event_bytes(stub)
+        return stub
+
+    def _scrub_pending_revokes(self, events: List[Dict[str, Any]]) -> None:
+        """Redact this machine's copies of events that were revoked on another machine before any write-back."""
+        for env in events:
+            if env["item"]["kind"] != "REVOKE":
+                continue
+            stored = self.mirror / f"{env['item']['ref']}.json"
+            if stored.is_file() and not loads_strict(stored.read_bytes())["item"].get("redacted"):
+                self._scrub_revoked(events, env["item"]["ref"])
+
+    def _scrub_revoked(self, events: List[Dict[str, Any]], target_id: str) -> bool:
+        """Replace the revoked event's stored copies with a redacted stub so the text is not committed."""
+        target = next((e for e in events if e["item"]["id"] == target_id), None)
+        if target is None:
+            return False
+        raw = _event_bytes(self._redacted(target))
         name = f"{target_id}.json"
         atomic_write_bytes(self.mirror / name, raw, mode=0o600)
         if (self.folder / name).is_file() or target.get("writer") == self.writer:
@@ -412,6 +474,7 @@ class TaskJournal:
             committed_env = {**envelope_to_write, "n": len(events) + 1, "sha256": actual_sha}
             _apply_event_to_acc(trial_acc, committed_env, when_key=parse_timestamp(now), known_key=None)
 
+            self._scrub_pending_revokes(events)
             self._sync_own_copies(events)
             self._write_event(envelope_to_write)
             events.append(committed_env)

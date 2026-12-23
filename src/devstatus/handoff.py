@@ -421,7 +421,7 @@ def assemble_handoff(store: ProjectStore, task_id: str, *, bounded: bool = True)
             "limits": j_state["limits"],
             "pending": j_state["pending"],
             "failed_attempts": j_state["failed_attempts"],
-            "conflicts": j_state.get("conflicts", []),
+            "conflicts": j_state.get("conflicts", []) + j_state.get("integrity_warnings", []),
         },
         "related_failures": [
             {k: r[k] for k in ("task_id", "id", "text", "matched_paths", "at") if k in r}

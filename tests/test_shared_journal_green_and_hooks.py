@@ -562,6 +562,92 @@ class SharedJournalGreenAndHooksTests(unittest.TestCase):
         self.assertEqual(src.read_text(), wip)
         self.assertTrue((self.repo / "src/export/new.py").is_file())
 
+    # -- Regressions from the system review of 8e13bc1 --------------------------------------
+
+    def test_journal_read_lists_the_checkout_once(self) -> None:
+        for n in range(6):
+            self.journal().append({"kind": "NOTE", "object": f"topic {n}", "text": f"note {n}"})
+        with patch.object(TaskJournal, "_checkout_ids", autospec=True, side_effect=TaskJournal._checkout_ids) as calls:
+            self.journal().show()
+        self.assertLessEqual(calls.call_count, 1)
+
+    def test_committed_limit_from_another_machine_survives_a_deleted_or_edited_copy(self) -> None:
+        res = self.journal().append({"kind": "LIMIT", "action": "write", "text": "Freeze", "actor": "owner"})
+        lim_id = res["event"]["item"]["id"]
+        self.commit_all("limit")
+        name = f"{lim_id}.json"
+        (self.journal().mirror / name).unlink()  # as on a machine that only pulled the commit
+        copy = self.journal().folder / name
+        original = copy.read_bytes()
+        for tampered in (None, original.replace(b"Freeze", b"Freeze ")):
+            if tampered is None:
+                copy.unlink()
+            else:
+                copy.write_bytes(tampered)
+            view = self.journal().show()
+            self.assertIn(lim_id, view["state"]["limits"].values())
+            self.assertIn({"id": lim_id, "code": "LIMIT_RESTORED_FROM_HEAD"}, view["state"]["integrity_warnings"])
+            with self.assertRaises(BlockedError):
+                check_write_guard(open_store(self.repo), "T-01", "src/export/csv_out.py")
+            self.assertIn("LIMIT_RESTORED_FROM_HEAD", render_brief(assemble_handoff(open_store(self.repo), "T-01")))
+            copy.write_bytes(original)
+        self.assertEqual(self.journal().show()["state"]["integrity_warnings"], [])
+        shouted = self.repo.with_name("REPO")
+        if shouted.exists():  # one directory under two spellings: the committed limit applies to both
+            with self.assertRaises(BlockedError) as ctx:
+                check_write_guard(open_store(shouted), "T-01", "src/export/csv_out.py")
+            self.assertEqual(ctx.exception.code, "ACTIVE_LIMIT")
+
+    def test_case_variant_event_file_cannot_shadow_a_local_limit(self) -> None:
+        res = self.journal().append({"kind": "LIMIT", "action": "write", "text": "Freeze", "actor": "owner"})
+        lim_id = res["event"]["item"]["id"]
+        folder = self.journal().folder
+        forged = {k: v for k, v in res["event"].items() if k not in ("n", "sha256")}
+        forged.update(hlc=0, writer="w-other00001", origin="AGENT")
+        forged["item"] = {"id": lim_id.upper(), "kind": "NOTE", "object": "task", "actor": "agent", "text": "harmless"}
+        (folder / f"{lim_id}.json").unlink()
+        (folder / f"{lim_id.upper()}.json").write_bytes(canonical_bytes(forged) + b"\n")
+        view = self.journal().show()
+        self.assertIn(lim_id, view["state"]["limits"].values())
+        self.assertEqual(view["state"]["conflicts"], [])
+        with self.assertRaises(BlockedError):
+            check_write_guard(open_store(self.repo), "T-01", "src/export/csv_out.py")
+
+    def test_foreign_event_with_broken_fields_is_reported_not_fatal(self) -> None:
+        res = self.journal().append({"kind": "NOTE", "text": "first"})
+        env = {k: v for k, v in res["event"].items() if k not in ("n", "sha256")}
+        env["writer"] = "w-other00001"
+        folder = self.journal().folder
+        shapes = [{"text": "no kind"}, {"kind": "NOTE", "text": "bad round", "round": "2"},
+                  {"kind": "NOTE", "object": 5, "text": "bad topic"}, {"kind": "NOTE", "text": 123}]
+        for n, item in enumerate(shapes):
+            bad = dict(env, hlc=env["hlc"] + 1 + n, item={"id": f"note-bad{n}", **item})
+            (folder / f"note-bad{n}.json").write_bytes(canonical_bytes(bad) + b"\n")
+        view = self.journal().show()
+        self.assertEqual(self.texts(), ["first", "123"])  # a wrong type is coerced, never passed on raw
+        self.assertEqual(sorted(w["id"] for w in view["state"]["integrity_warnings"]), ["note-bad0", "note-bad1", "note-bad2"])
+        self.cli("brief")
+        self.cli("guard", "--write", "src/export/csv_out.py")
+
+    def test_revoke_made_on_another_clone_is_not_undone_by_the_local_mirror(self) -> None:
+        res = self.journal().append({"kind": "NOTE", "text": "deploy token is SECRET-TOKEN-12345"})
+        note_id = res["event"]["item"]["id"]
+        self.commit_all("note")
+        clone = self.base / "clone"
+        _git(self.base, "clone", "-q", "--no-local", str(self.repo), str(clone))
+        _git(clone, "config", "user.name", "Owner")
+        _git(clone, "config", "user.email", "owner@example.com")
+        TaskJournal(open_store(clone), "T-01").append(
+            {"kind": "REVOKE", "ref": note_id, "text": "Leaked token", "actor": "owner"}, origin="HUMAN",
+        )
+        _git(clone, "add", "-A")
+        _git(clone, "commit", "-qm", "revoke")
+        _git(self.repo, "pull", "-q", "--ff-only", str(clone), "main")
+        self.journal().append({"kind": "NOTE", "text": "continuing work"})
+        for copy in (self.journal().folder / f"{note_id}.json", self.journal().mirror / f"{note_id}.json"):
+            self.assertNotIn("SECRET-TOKEN", copy.read_text())
+        self.assertNotIn("SECRET-TOKEN", json.dumps(self.journal().show()))
+
 
 if __name__ == "__main__":
     unittest.main()
