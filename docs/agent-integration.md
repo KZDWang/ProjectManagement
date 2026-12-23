@@ -86,12 +86,13 @@ On an authorized task the agent can use `devstatus brief`, `devstatus log --fail
 
 - **`SessionStart`**: Runs `devstatus guard --cc-hook` -> prints `devstatus brief` to `stdout` so Claude receives verified task facts immediately. This also fires after compaction (`source: "compact"`), so the facts survive a lossy summary.
 - **`UserPromptSubmit`**: Prints nothing unless the brief changed since this session last saw it; then prints only the changed lines (for example `Verification: PASS / STALE`). State per session lives in `<git-common-dir>/devstatus/hook-sessions/`.
-- **PreToolUse** guards reads and writes using a selected task. The host supplies [allowed and excluded roots](release-checks.md) before any inspection. The Bash hook permits bounded DevStatus queries, logging and pinned verification. Other shell operations need explicit authorization through the host. File tools are blocked when any of these conditions holds.
+- **PreToolUse** guards reads and writes using a selected task. The host supplies [allowed and excluded roots](release-checks.md) before any inspection. File tools are blocked when any of these conditions holds.
   - A write targets a `PAUSED` or `CLOSED` task, or no task is selected
   - Another live `git worktree` holds the claim on the task
   - The write falls outside the task scope or the read targets a different repository
-  - The agent attempts to directly edit `receipt.json` or `decisions.jsonl`
-- **`Stop`**: Runs `devstatus guard --cc-hook` -> blocks premature turn completion with exit code **`2`** if verification is `STALE` or `FAILED`, instructing Claude to run `devstatus verify` first.
+  - The agent attempts to directly edit `receipt.json` or `decisions.jsonl`. Protected paths are matched by file identity, so another spelling such as `.DEVSTATUS/` on a case-insensitive volume is blocked too
+- **Bash** runs only a short list of DevStatus commands for the selected task: `brief`, `status`, `resume`, `handoff`, `history`, `diff`, `verify`, `log`, `guard --write PATH`, `acceptance show`, `acceptance plan` and `capture --show`. A `log` cannot name another task. Every other shell command exits `2`, including `git status`, `ls`, test runners, `devstatus task list`, `devstatus search` and `devstatus propose`. So does a `log` whose text contains shell punctuation such as `(`, `;` or `$`. With no task selected, or two open tasks and no claim, every read and every shell command is blocked. Claude Code treats exit `2` as a denial with no approval prompt, so the session cannot ask for an exception. The owner runs those commands in a separate terminal.
+- **`Stop`**: Runs `devstatus guard --cc-hook` -> blocks premature turn completion with exit code **`2`** if verification is `STALE` or `FAILED`, instructing Claude to run `devstatus verify` first. A stop that Claude Code has already continued once (`stop_hook_active`) is always released, even when the project is excluded or cannot be opened.
 
 `init` runs the hook command once and refuses to install one that cannot start. The `PreToolUse` and `Stop` hooks fail closed: if DevStatus cannot run (not installed after a fresh clone, broken config), the hook exits `2` with a message instead of silently allowing the action. `SessionStart` and `UserPromptSubmit` stay non-blocking.
 

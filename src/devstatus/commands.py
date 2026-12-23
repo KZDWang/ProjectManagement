@@ -18,7 +18,7 @@ from .handoff import assemble_handoff, related_failures, render_brief, render_re
 from .hosts import describe_hints, describe_proposal, handle_claude_code_hook, install_hosts, project_hints, propose_task
 from .journal import TaskJournal
 from .journal_replay import HUMAN_ONLY_EVENT_KINDS
-from .policy import require_human, running_in_agent_session
+from .policy import limit_action, require_human, running_in_agent_session
 from .snapshots import changes_since_green, diff_since_green, green_warning, rewind_to_green
 from .specs import inspect_specs, record_spec_decision
 from .store import ProjectStore, infer_task_id, init_personal, init_store, open_store
@@ -328,7 +328,7 @@ def cmd_log(args: argparse.Namespace, cwd: Path) -> int:
     elif args.decision:
         kind, text = "DECIDE", args.decision
     elif args.limit:
-        kind, action = "LIMIT", args.limit
+        kind, action = "LIMIT", limit_action(args.limit)
         if not text:
             raise ValidationError("MISSING_LIMIT_TEXT", "Provide a reason message when setting `--limit <ACTION>`.")
 

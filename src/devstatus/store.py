@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .atomic import digest, atomic_write_bytes, atomic_write_json, file_lock, load_json_file, parse_timestamp, validate_id
 from .errors import BlockedError, ValidationError
-from .policy import permitted, require_access
+from .policy import permitted, relative_to_root, require_access
 from .git_ops import GitInfo, discover_git_info
 
 CONFIG_SCHEMA = "devstatus-config/2"
@@ -287,13 +287,14 @@ def _applicable_contract(start_dir: Path, info: Optional[GitInfo]) -> Optional[P
 
 
 def _resolve_runtime_dir(workspace_root: Path, git_info: Optional[GitInfo]) -> Path:
-    # Share <git-common-dir>/devstatus whenever workspace_root lives inside a Git repository/worktree
-    if git_info is not None:
-        if workspace_root == git_info.toplevel:
+    # Share <git-common-dir>/devstatus whenever workspace_root lives inside a Git repository/worktree.
+    # Compare by file identity: a checkout opened as `/Repo` on a case-insensitive volume must not get a
+    # runtime directory of its own and miss the shared pause and claim state.
+    rel = relative_to_root(workspace_root, git_info.toplevel) if git_info is not None else None
+    if git_info is not None and rel is not None:
+        if not rel.parts:
             return git_info.common_dir / "devstatus"
-        if git_info.toplevel in workspace_root.parents:
-            rel_sub = workspace_root.relative_to(git_info.toplevel).as_posix().replace("/", "__")
-            return git_info.common_dir / "devstatus" / "subprojects" / rel_sub
+        return git_info.common_dir / "devstatus" / "subprojects" / rel.as_posix().replace("/", "__")
     return workspace_root / ".devstatus" / "local"
 
 
