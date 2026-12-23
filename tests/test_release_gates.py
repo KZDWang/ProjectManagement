@@ -964,3 +964,72 @@ assert not ({"devstatus.records", "devstatus.migration", "devstatus.impact"} & s
         restored = json.loads(self.cli("verify", "T", "--json"))
         self.assertIsNone(restored["snapshot_warning"])
         self.assertTrue(restored["receipt"]["last_green"])
+
+    # -- Regressions from the system review of 8e13bc1 --------------------------------------
+
+    def bash_hook(self, command, code=0):
+        return self.cli("guard", "--cc-hook", agent=True, code=code, stdin=json.dumps({
+            "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}}))
+
+    def test_limit_actions_use_a_fixed_vocabulary(self):
+        self.new()
+        refusal = self.cli("log", "--limit", "writes", "Freeze", code=4)
+        self.assertIn("UNKNOWN_LIMIT_ACTION", refusal)
+        self.assertIn("write", refusal)
+        self.cli("guard", "--write", "src/value")
+        self.cli("log", "--limit", "Write", "Freeze")
+        self.assertIn("ACTIVE_LIMIT", self.cli("guard", "--write", "src/value", code=2))
+
+    def test_protected_paths_are_matched_by_identity_not_spelling(self):
+        self.cli("task", "new", "T", "Unscoped", "--verify-cmd", "python3 check.py")
+        self.cli("guard", "--write", "src/value")
+        for path, code in ((".DEVSTATUS/config.json", "FORGED_EVIDENCE_BLOCKED"),
+                           (".dev\u017ftatus/config.json", "FORGED_EVIDENCE_BLOCKED"),
+                           (".GIT/devstatus/controls.json", "FORGED_EVIDENCE_BLOCKED"),
+                           (".Claude/settings.json", "HOOK_TAMPER_BLOCKED"),
+                           (".claude/SETTINGS.local.json", "HOOK_TAMPER_BLOCKED"),
+                           (".GIT/hooks/pre-commit", "GIT_METADATA_PROTECTED")):
+            self.assertIn(code, self.cli("guard", "--write", path, code=2), path)
+            self.cli("guard", "--cc-hook", agent=True, code=2, stdin=json.dumps({
+                "hook_event_name": "PreToolUse", "tool_name": "Edit", "tool_input": {"file_path": path}}))
+
+    def test_excluded_root_applies_under_another_spelling(self):
+        self.new()
+        shouted = self.repo.with_name("REPO")
+        with patch.dict(os.environ, DEVSTATUS_DENY_ROOTS=str(shouted)):
+            self.assertIn("ACCESS_DENIED", self.cli("brief", code=2))
+        if not shouted.exists():  # case-sensitive file system: an allow root must not widen by spelling
+            with patch.dict(os.environ, DEVSTATUS_ALLOW_ROOTS=str(shouted)):
+                self.assertIn("ACCESS_DENIED", self.cli("brief", code=2))
+
+    def test_hook_log_stays_on_the_selected_task(self):
+        self.new()
+        self.cli("task", "new", "X", "Other", "--scope", "a.md")
+        self.cli("task", "claim", "T")
+        self.bash_hook('devstatus log "progress"')
+        for command in ('devstatus log --tas X "x"', 'devstatus log --ta=X "x"',
+                        'devstatus log X --decision "use mongo" --object db'):
+            self.bash_hook(command, code=2)
+        self.cli("log", "--tas", "X", "x", code=4)  # the CLI itself no longer expands abbreviated options
+
+    def test_active_stop_hook_is_released_before_the_store_opens(self):
+        self.new()
+        payload = {"hook_event_name": "Stop", "cwd": str(self.repo)}
+        for excluded in (self.repo / "src", self.repo):
+            with patch.dict(os.environ, DEVSTATUS_DENY_ROOTS=str(excluded)):
+                self.assertIn("ACCESS_DENIED", self.cli("guard", "--cc-hook", agent=True, code=2, stdin=json.dumps(payload)))
+                self.cli("guard", "--cc-hook", agent=True, stdin=json.dumps(dict(payload, stop_hook_active=True)))
+                self.cli("guard", "--cc-hook", code=2, stdin=json.dumps({"hook_event_name": "SessionStart"}))
+
+    def test_pause_reaches_a_sibling_worktree_opened_under_another_spelling(self):
+        self.new()
+        self.commit("base")
+        sibling = self.repo.with_name("wt2")
+        self.git("worktree", "add", "-q", "-b", "side", str(sibling))
+        shouted = sibling.with_name("WT2")
+        if not shouted.exists():
+            self.skipTest("case-sensitive file system: another spelling is another directory")
+        self.cli("-C", str(sibling), "guard", "--write", "src/value")
+        self.cli("task", "pause", "T", "-r", "hold")
+        for spelling in (sibling, shouted):
+            self.assertIn("TASK_PAUSED", self.cli("-C", str(spelling), "guard", "--write", "src/value", code=2))

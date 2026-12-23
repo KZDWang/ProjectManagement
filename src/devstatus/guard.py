@@ -11,7 +11,7 @@ from .errors import BlockedError
 from .evidence import material_pins
 from .journal import TaskJournal
 from .models import TaskRecord
-from .policy import limits_writes, require_access
+from .policy import folded_parts, inside, limits_writes, relative_to_root, require_access
 from .specs import inspect_specs
 from .store import ProjectStore
 from .tasks import get_claims, load_task, unmet_dependencies
@@ -22,8 +22,9 @@ from .workspace import capture_workspace, matches_task_scope, selected_repos
 def _locate_repo_for_path(store: ProjectStore, resolved: Path) -> Optional[Tuple[str, str]]:
     """Return (repo_id, rel_posix_path) if `resolved` falls inside one of the workspace repositories."""
     for rid, r_root in store.repositories.items():
-        if resolved == r_root or r_root in resolved.parents:
-            return rid, resolved.relative_to(r_root).as_posix()
+        rel = relative_to_root(resolved, r_root)
+        if rel is not None:
+            return rid, rel.as_posix()
     return None
 
 
@@ -78,7 +79,7 @@ def check_read_guard(
     resolved = ((base_dir or store.workspace_root) / path).resolve()
     require_access(resolved, tree=True)
     location = _locate_repo_for_path(store, resolved)
-    if location is None or not task_id or ".git" in Path(location[1]).parts:
+    if location is None or not task_id or ".git" in folded_parts(Path(location[1])):
         raise BlockedError("READ_NOT_AUTHORIZED", "Select an authorized task and project before reading.")
     task = load_task(store, task_id)
     if location[0] not in selected_repos(store, task.scope, task.repositories):
@@ -98,22 +99,18 @@ def check_write_guard(
     resolved = (anchor / target_path).resolve() if not Path(target_path).is_absolute() else Path(target_path).resolve()
 
     require_access(resolved, tree=True)
-    # 1. Always block direct agent edits to .devstatus/**, runtime_dir/**, and .claude/settings.json
-    if (
-        resolved == store.contract_dir
-        or store.contract_dir in resolved.parents
-        or resolved == store.runtime_dir
-        or store.runtime_dir in resolved.parents
-    ):
+    # 1. Always block direct agent edits to .devstatus/**, runtime_dir/**, and .claude/settings.json.
+    #    Match by file identity and folded names: `.DEVSTATUS/…` is the same file on a case-insensitive volume.
+    if inside(resolved, store.contract_dir, by_name=True) or inside(resolved, store.runtime_dir, by_name=True):
         raise BlockedError(
             "FORGED_EVIDENCE_BLOCKED",
             f"Direct edits to DevStatus state file '{resolved.name}' are forbidden. Use `devstatus` CLI subcommands.",
         )
 
-    claude_settings = {
+    claude_settings = [
         (store.workspace_root / ".claude" / name).resolve() for name in ("settings.json", "settings.local.json")
-    }
-    if resolved in claude_settings:
+    ]
+    if any(inside(resolved, target, by_name=True) for target in claude_settings):
         raise BlockedError(
             "HOOK_TAMPER_BLOCKED",
             "Direct edits to `.claude/settings.json` / `settings.local.json` hook guardrails are blocked.",
@@ -121,13 +118,13 @@ def check_write_guard(
 
     # 2. Enforce workspace containment
     repo_loc = _locate_repo_for_path(store, resolved)
-    if repo_loc is None and store.workspace_root not in resolved.parents and resolved != store.workspace_root:
+    if repo_loc is None and not inside(resolved, store.workspace_root):
         raise BlockedError(
             "OUTSIDE_WORKSPACE_WRITE",
             f"Blocked write outside workspace '{store.workspace_root}': {resolved}",
         )
 
-    if repo_loc is not None and ".git" in Path(repo_loc[1]).parts:
+    if repo_loc is not None and ".git" in folded_parts(Path(repo_loc[1])):
         raise BlockedError("GIT_METADATA_PROTECTED", "Task write scope does not include Git metadata.")
 
     # 3. Global cross-worktree claim check — runs even when `task_id` is None!
@@ -270,9 +267,10 @@ def _segment_writes_protected(tokens: List[str], inside_protected: bool) -> bool
 def check_bash_guard(store: ProjectStore, command: str) -> Dict[str, Any]:
     """Best-effort block of shell commands that write DevStatus evidence/hook config or spoof the session role.
 
-    Reads stay allowed, and so do `git`/`devstatus` invocations except git subcommands that overwrite paths under
-    `.devstatus/`. Owner events dropped into the checkout without being committed are ignored by journal replay,
-    and `devstatus ci` re-running receipts on a clean checkout is the authoritative check.
+    On its own this check lets reads and ordinary `git`/`devstatus` invocations through. The Claude Code hook
+    does not stop here: `check_shell_action` runs this first for the more specific error, then refuses every
+    command outside its short DevStatus allowlist. Owner events dropped into the checkout without being
+    committed are ignored by journal replay, and `devstatus ci` on a clean checkout is the authoritative check.
     """
     runtime = str(store.runtime_dir)
     tokens = _tokenize(command.replace(runtime, ".git/devstatus"))
@@ -344,7 +342,10 @@ def check_shell_action(store: ProjectStore, task_id: Optional[str], command: str
                         and set(options[::2]) <= {"--by", "--check", "--map", "--test-file"}):
                     return result
             if words[1] == "log" and not any(t.startswith(("--task", "-t")) for t in words[2:]):
-                return result
+                # The log stays on the selected task: no other task ID as an option value or as the message.
+                others = set(store.list_task_ids()) - {task_id}
+                if not any(t.split("=", 1)[-1] in others for t in words[2:]):
+                    return result
     raise BlockedError("SHELL_APPROVAL_REQUIRED", "Use a guarded tool or request explicit host approval for this shell operation.")
 
 

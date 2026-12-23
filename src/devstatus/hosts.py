@@ -533,6 +533,11 @@ def handle_claude_code_hook(store_dir: Path, raw_stdin: str, *, as_json: bool = 
     payload: Dict[str, Any] = raw_payload
 
     event_name = str(payload.get("hook_event_name") or "")
+    if event_name == "Stop" and payload.get("stop_hook_active") is True:
+        # The session already continued once for this stop. Release it before anything can fail: an excluded
+        # or damaged project must not keep an agent from ever ending its turn.
+        return EXIT_OK
+    require_access(store_dir)
     hook_cwd = Path(str(payload["cwd"])).resolve() if isinstance(payload.get("cwd"), str) else store_dir
 
     try:

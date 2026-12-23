@@ -1,0 +1,20 @@
+{
+  "paths": {
+    "README.md": "38ea4b161cc5241cb7c2b9194f9379648d4d206a5a3124485eb2762596d5b190",
+    "docs/agent-integration.md": "199d6a00c0f2b1b7bafcd64fc188e2447560a6c86aadc2f0708797d9844ab41d",
+    "docs/architecture.md": "20a429997bb3864accf3c131be7c7b9011e00c1da7c699949d147f53d4f6000d",
+    "docs/cli.md": "11b146bed3e9ba407dfbd980533ee806bdf0e0a2a31b08abba0cfc8bce2d0c43",
+    "src/devstatus/cli.py": "1d071d66fe2e472664f02c2a6e277167c6c6ab683d5321e5b1a6f271fcced7ef",
+    "src/devstatus/commands.py": "3a461a2450bbacd19a2102f916e01883dd029d78f9128b484164e03f8be2e8cd",
+    "src/devstatus/git_ops.py": "ae49817562655486042372360567c8740ab3341b23d3d72b8d0e59ea766530e5",
+    "src/devstatus/guard.py": "cb23eff976883d899c4626011ed247d4be543e65f9f0b6ed3a7586d36026a495",
+    "src/devstatus/handoff.py": "e869f9e7b0c15c3e2af8ab4c287de55a9eeb2d4551aa75f00a2b4232eedd3edd",
+    "src/devstatus/hosts.py": "fc1f41e4f0501ba0efa393870f1f9ffd9933bac81c2d6edbc2a94247cffe65a4",
+    "src/devstatus/journal.py": "200f04f05b6506f805cf9b1fbf98f07addef78f66879b86179f00b397932a246",
+    "src/devstatus/policy.py": "53fb17c57eacf6bee856f86bd4525e4765704cb161d18373e7b584af76732051",
+    "src/devstatus/store.py": "058e1a29e80c4028645faac56999f5fbb1c88fc2d644d1687db1f8e010209a6a",
+    "tests/test_release_gates.py": "351b8442087e7342a8a7e4012db75f7a8a8b7e5af34c81e4a120cda86d337e03",
+    "tests/test_shared_journal_green_and_hooks.py": "6a2aef2429e9d1b602edf8ef46ac8f0e78e35cd33afb381b9cc58da3e683d894"
+  },
+  "task": "PR-1"
+}

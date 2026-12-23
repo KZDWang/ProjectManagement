@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
-from typing import Callable, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 from . import EXIT_INVALID_ARGS, __version__
 from . import commands as c
@@ -31,8 +31,16 @@ def _run_optional(args: argparse.Namespace, cwd: Path) -> int:
     return cmd_capture(args, cwd) if args.subcommand == "capture" else cmd_record(args, cwd)
 
 
+class _Parser(argparse.ArgumentParser):
+    """Options are spelled in full. An abbreviation such as `--tas` would slip past checks that read the command line."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="devstatus",
         description="Hand off a coding task with its decisions, permissions and verification evidence.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -358,7 +366,8 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
     root = Path(args.cwd).resolve()
     if args.subcommand == "connect" and args.event and digest(str(root)) != args.event[0]:
         return 0  # A shared client may invoke this observer in an unrelated checkout.
-    require_access(root)
+    if not (args.subcommand == "guard" and args.cc_hook):
+        require_access(root)  # A lifecycle hook checks access itself, after it has read which event this is.
     for directory in (root, *root.parents):
         if not permitted(directory):
             break
